@@ -157,6 +157,62 @@ struct RoFormerTests {
         #expect(psnr(left, out[0]) > 100 && psnr(right, out[1]) > 100)
     }
 
+    /// The chunk plan is the 1.5.0 loop's walk: same starts, lengths, and per-batch fade rule.
+    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4, .melVocalsFV4.overlapping(2)])
+    func planIsDemixsWalk(_ c: RoFormerSeparator.Configuration) {
+        for length in [c.chunk / 3, c.chunk, 2 * c.chunk + 7, 9 * c.step + 1, 40 * c.step] {
+            var expected: [RoFormerSeparator.Planned] = [], batch: [(Int, Int)] = [], i = 0
+            while i < length {                                   // the 1.5.0 loop, verbatim in shape
+                batch.append((i, min(c.chunk, length - i))); i += c.step
+                if batch.count >= c.batchSize || i >= length {
+                    let fade: RoFormerSeparator.Fade = i - c.step == 0 ? .noFadeIn : i >= length ? .noFadeOut : .both
+                    expected += batch.map { .init(start: $0.0, length: $0.1, fade: fade) }; batch.removeAll()
+                }
+            }
+            #expect(RoFormerSeparator.plan(c, length: length) == expected)
+        }
+    }
+
+    /// The first pass of skipping tiles the recording: every sample lies in a chunk it runs.
+    @Test(arguments: [RoFormerSeparator.Configuration.sixStem, .melVocalsFV4, .melVocalsFV4.overlapping(3)])
+    func firstPassCoversEverySample(_ c: RoFormerSeparator.Configuration) {
+        for length in [c.chunk + 5, 7 * c.chunk + c.step / 2, 31 * c.step] {
+            let plan = RoFormerSeparator.plan(c, length: length)
+            var covered = [Bool](repeating: false, count: length)
+            for j in RoFormerSeparator.coarse(plan, overlap: c.overlap) {
+                for n in plan[j].start..<(plan[j].start + plan[j].length) { covered[n] = true }
+            }
+            #expect(covered.allSatisfy { $0 })
+        }
+    }
+
+    /// A chunk runs when a loud block lies in its span or within the margin of it; the rest,
+    /// first-pass chunks included, are skipped.
+    @Test func skippingKeepsChunksNearSound() {
+        let c = RoFormerSeparator.Configuration.melVocalsFV4          // step 1 s, chunk 8 s
+        let length = 40 * c.step
+        let plan = RoFormerSeparator.plan(c, length: length)
+        let first = RoFormerSeparator.coarse(plan, overlap: c.overlap)
+        let loudAt = 200 * 4_410                                     // one loud block (a tenth of a second) at 20 s
+        var outputs: [Int: [[[Float]]]] = [:]
+        for j in first {
+            var stem = [[Float]](repeating: [Float](repeating: 1e-5, count: c.chunk), count: 2)   // −100 dBFS
+            let p = plan[j]
+            if (p.start..<(p.start + p.length)).contains(loudAt) {
+                for ch in 0..<2 { for n in 0..<4_410 { stem[ch][loudAt - p.start + n] = 0.1 } }
+            }
+            outputs[j] = [stem]
+        }
+        let skipping = RoFormerSeparator.Skipping(threshold: -60, margin: 2)
+        let active = RoFormerSeparator.activeChunks(plan, outputs: outputs, length: length, skipping: skipping)
+        let reach = Int(2 * RoFormerSeparator.sampleRate)
+        for (j, p) in plan.enumerated() {
+            let near = p.start - reach <= loudAt + 4_409 && loudAt <= p.start + p.length - 1 + reach
+            #expect(active[j] == near, "chunk \(j) at \(p.start)")
+        }
+        #expect(active.contains(false) && active.contains(true))
+    }
+
     // MARK: - Model (skipped unless the asset is installed and references exist)
 
     @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4])
@@ -223,6 +279,32 @@ struct RoFormerTests {
         for ch in 0..<2 {
             let worst = (0..<n).map { abs(vocals[ch][$0] + instrumental[ch][$0] - mix[ch][$0]) }.max() ?? 0
             #expect(worst < 1e-6)
+        }
+    }
+
+    /// Skipping (FV4): six voiced seconds then eight silent ones. The silent chunks are never
+    /// run, the vocal there is exactly silence and the instrumental exactly the mix, and the
+    /// voiced seconds come out as the full run makes them.
+    @Test func skippingLeavesTheVoiceAsTheFullRunMakesIt() async throws {
+        let c = RoFormerSeparator.Configuration.melVocalsFV4.overlapping(4)   // fewer chunks, same rule
+        guard let asset = installedAsset(c), let refs = referenceFolder(.melVocalsFV4), let clip = clips(in: refs).first else { return }
+        let (channels, rate) = try VocalIsolator.readAudio(URL(fileURLWithPath: "\(refs)/\(clip)/audio_44k.wav"))
+        let voiced = Int(rate * 6), n = Int(rate * 14)
+        let mix = (0..<2).map { Array(channels[$0].prefix(voiced)) + [Float](repeating: 0, count: n - voiced) }
+        let full = try await RoFormerSeparator(contentsOf: asset, configuration: c, verifying: false)
+        let reference = try await full.separate(mix, sampleRate: rate)
+        let gated = try await RoFormerSeparator(contentsOf: asset, configuration: c, verifying: false, skipping: .standard)
+        let stems = try await gated.separate(mix, sampleRate: rate)
+        print("ROFORMER skipping: \(gated.skippedChunks) chunk(s) never run")
+        #expect(gated.skippedChunks > 0)
+        let vocals = try #require(stems["vocals"]), instrumental = try #require(stems["instrumental"])
+        let want = try #require(reference["vocals"])
+        let quietFrom = voiced + Int(rate * (RoFormerSeparator.Skipping.standard.margin + 0.1))
+        for ch in 0..<2 {
+            #expect(sdr(Array(want[ch].prefix(voiced)), Array(vocals[ch].prefix(voiced))) > 100)
+            #expect(vocals[ch][quietFrom...].allSatisfy { $0 == 0 })
+            #expect((0..<n).map { abs(vocals[ch][$0] + instrumental[ch][$0] - mix[ch][$0]) }.max()! < 1e-6)
+            #expect((quietFrom..<n).allSatisfy { instrumental[ch][$0] == mix[ch][$0] })
         }
     }
 

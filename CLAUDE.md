@@ -110,6 +110,38 @@ The package floor is macOS 27 (Core AI); MDX via Core ML still works there.
   Parity (20 s clip, overlap 8): chunks 124–143 dB, clip 142 dB PSNR / 122 dB
   SDR. Refs: `reference_roformer.py --model-type mel_band_roformer
   --num-overlap 8`, env `STEMS_MEL_ROFORMER_FV4_REFS`.
+- **RoFormer speed (measured 2026-12-08, 1.6.0).** *48 kHz is not slower*: resampling an 8-minute
+  track is 0.3 s per pass, the model runs at 44.1 kHz so the chunk count per second is the same,
+  and the CPU side of an SW chunk is ~0.1 s (STFT 8 ms, six iSTFTs 45 ms) — the rest is GPU. A
+  30-s Home clip at 48 and at 44.1 kHz ran 4.5 s/chunk each, back to back. What varies is the
+  GPU itself, 2–3× with the laptop's state: the same SW clip took 32 s and, minutes later, 84 s
+  (`thermalState` fair); FV4's 20-s clip 58–159 s unverified; four MUSDB tracks in a row went
+  32 → 46 → 110 → 70 s per audio-minute. Home (48 kHz, 8:16) verified: 889 s, 77 chunks at
+  9.2–15.9 s (median 11.4) — exactly the slow state's 11.4–12.7 s/chunk that the 30-s clip AT
+  44.1 kHz showed the same evening; 7.8 GB peak, 65 s user + 87 s sys CPU. Compare
+  timings only back to back, alternating, and never with another GPU job running.
+- **Batching chunks per GPU run: rejected.** A flexible batch axis (`torch.export` Dim) converts
+  but the MPS lowering fails at run time (`'mps.strided_slice' … ?x8x801x1 vs ?x8x801x0`). Fixed
+  batch 2 (FV4): 131–139 dB to batch 1 and within run-to-run noise on time (73–79 s vs 81 s).
+  Fixed batch 4: slower (104 s) and WRONG — 9–16 dB SDR to batch 1, though Core AI's Python
+  check on the same asset said 110 dB: the time-transformer attention at batch 4 is
+  4·60 × 801² × 8 heads × 4 B ≈ 4.9 GB, past 4 GiB. SW's is ~2.6 GB for ONE chunk, so it cannot
+  batch at all. One chunk at a time is already GPU-bound.
+- **FV4 float16: rejected as the default.** `export_roformer.py --precision float16` (MDX's
+  `Half` wrapper; 457 MB) is 1.4–1.7× faster, mask 41 dB SNR to torch, and end to end against
+  float32: vocals 63.2 / 51.7 / 58.1 dB SDR, instrumental 62.6 / 135.4 / 65.4 (Angels, Get Off,
+  Home clips) — under the 60 dB bar twice. The option stays for `--weights` use.
+- **Skipping (`RoFormerSeparator.Skipping`, 1.6.0; the CLI's FV4 default).** First every
+  `overlap`-th chunk and the last (they tile the recording), then only chunks whose span ±
+  `margin` (2 s) holds a 0.1-s block where the first pass's stem is above `threshold`
+  (−60 dBFS); the rest are chunks of silence (window still counted). Every chunk covering a loud
+  block, or anything within the margin of one, runs — so the voiced regions are the full run
+  BIT FOR BIT (accumulation stays in plan order; first-pass outputs wait in a dictionary). Clips:
+  Angels 20 s skipped 0, identical; Angels' ending 1 of 44 skipped, voiced inf dB, the rest
+  −136 dBFS error; Get Off 30 s (no voice) 29 of 44 skipped, 25 s vs ~95 s, error −97 dBFS. The
+  no-skip path is bit-identical to 1.5.0 (SW clip, `cmp`). Whole songs, unverified: Get Off
+  (rebuilt as the sum of its SW stems — the original download is gone) 892 → 82 s, 343 of 393
+  never run, vocal error −101 dBFS; Angels 422 → 386 s, 19 of 250, 172 voiced s identical.
 - **RoFormerTests is `.serialized`**: run in parallel, three tests each loaded
   a 0.9 GB asset onto the GPU at once and the process died with signal 11.
 - Test fixtures under `Fixtures/Demucs/` are reached with

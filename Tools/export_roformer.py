@@ -8,6 +8,11 @@ Mel-Band RoFormer (Wang, Lu, Won — ByteDance, 2023; same implementation).
 
     uv run Tools/export_roformer.py --config <yaml> --checkpoint <ckpt> [--msst <checkout>] [--out Tools/exports] [--install]
         [--model-type bs_roformer|mel_band_roformer] [--name bs_roformer] [--license MIT --author …] [--check] [--taps]
+        [--precision float32|float16]
+
+`--precision float16` wraps the core in half (weights and arithmetic) behind float32 `x` and `mask`,
+named stems-<name>-float16.aimodel. Measured on FV4 (2026-12-08): 1.4–1.7× faster but 52–63 dB SDR
+to float32 end to end, so the float32 assets stay the defaults; pass a half asset with `--weights`.
 
 `--check` runs the saved asset (Core AI's Python runtime) on the test chunk and prints the mask's
 SNR against torch; `--taps` also exports a debug asset whose outputs are the band split, every
@@ -45,6 +50,8 @@ ap.add_argument("--install", action="store_true"); ap.add_argument("--clip", hel
 ap.add_argument("--license", default="MIT"); ap.add_argument("--author", default="weights ZFTurbo (MIT)")
 ap.add_argument("--check", action="store_true", help="run the saved asset and compare its mask to torch")
 ap.add_argument("--taps", action="store_true", help="also export a per-layer debug asset and compare every layer")
+ap.add_argument("--precision", choices=["float32", "float16"], default="float32",
+                help="float16: weights and arithmetic in half behind float32 x and mask (the host is unchanged)")
 args = ap.parse_args()
 sys.path.insert(0, args.msst); os.chdir(args.msst)
 from utils.settings import get_model_from_config
@@ -135,8 +142,20 @@ print(f"Core + STFT/mask/iSTFT vs model(chunk): max |diff| {(ours - theirs).abs(
 # plane: equal to rounding, not bit for bit.
 assert torch.equal(ours, theirs) if not MEL else torch.allclose(ours, theirs, rtol=0, atol=1e-5)
 
+class Half(nn.Module):
+    """The core in half precision behind float32 input and output, so the host is unchanged
+    (export_mdx.py's wrapper). Checked against the float32 torch core, never run in torch:
+    torch's half on the CPU is a known multi-minute hang."""
+    def __init__(self, inner):
+        super().__init__(); self.inner = inner.half()
+    def forward(self, x):
+        out = self.inner(x.half())
+        return tuple(o.float() for o in out) if isinstance(out, tuple) else out.float()
+
 def convert(module, output_names):
     t0 = time.time()
+    if args.precision == "float16":
+        import copy; module = Half(copy.deepcopy(module)).eval()
     with torch.no_grad():
         ex = torch.export.export(module, (x,)).run_decompositions(coreai_torch.get_decomp_table())
     ops = sorted({str(n.target) for n in ex.graph.nodes if n.op == 'call_function'})
@@ -166,9 +185,9 @@ meta = AIModelAssetMetadata()
 arch = "Wang, Lu, Won (ByteDance) — Mel-Band RoFormer" if MEL else "Lu, Wang, Kong, Hung (ByteDance) — BS-RoFormer"
 meta.author = f"{arch}; implementation lucidrains (MIT); {args.author}; Core AI export by VocalIsolation"
 meta.license = args.license
-meta.model_description = f"{'Mel-Band' if MEL else 'BS'}-RoFormer {args.name}: x [1,{T},{2*S_*F}] = STFT as (f s c) per frame → mask [1,{N},{T},{2*S_*F}]; STFT (n_fft {nfft}, hop {hop}), complex mask, DC zeroing, iSTFT and chunking in the host. Stems {[config.training.target_instrument] if config.training.get('target_instrument') else list(config.training.instruments)}."
+meta.model_description = f"{'Mel-Band' if MEL else 'BS'}-RoFormer {args.name} ({args.precision}): x [1,{T},{2*S_*F}] = STFT as (f s c) per frame → mask [1,{N},{T},{2*S_*F}]; STFT (n_fft {nfft}, hop {hop}), complex mask, DC zeroing, iSTFT and chunking in the host. Stems {[config.training.target_instrument] if config.training.get('target_instrument') else list(config.training.instruments)}."
 meta.creation_date = int(time.time())
-out = Path(args.out) / f"stems-{args.name}-float32.aimodel"; out.parent.mkdir(parents=True, exist_ok=True)
+out = Path(args.out) / f"stems-{args.name}-{args.precision}.aimodel"; out.parent.mkdir(parents=True, exist_ok=True)
 if out.exists(): shutil.rmtree(out)
 program.save_asset(out, meta)
 print(f"saved {out} ({sum(f.stat().st_size for f in out.rglob('*'))/1e6:.0f} MB) in {time.time()-t0:.0f} s", flush=True)
@@ -179,7 +198,7 @@ if args.check:
 if args.taps:
     tapped = Core(model, taps=True).eval(); names = tapped.tap_names()
     with torch.no_grad(): want = [t.numpy() for t in tapped(x)]
-    tap_out = Path(args.out) / f"stems-{args.name}-taps-float32.aimodel"
+    tap_out = Path(args.out) / f"stems-{args.name}-taps-{args.precision}.aimodel"
     if tap_out.exists(): shutil.rmtree(tap_out)
     convert(tapped, names).save_asset(tap_out, meta)
     got = run_asset(tap_out, names)

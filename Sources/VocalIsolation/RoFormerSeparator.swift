@@ -107,25 +107,55 @@ public final class RoFormerSeparator: Sendable {
         public subscript(_ name: String) -> [[Float]]? { sources.firstIndex(of: name).map { stems[$0] } }
     }
 
+    /// Chunks that may be left out: see ``RoFormerSeparator/init(contentsOf:configuration:verifying:skipping:)``.
+    public struct Skipping: Sendable, Equatable {
+        /// A tenth-of-a-second block is active when any predicted stem's RMS in it, in the
+        /// first pass, is above this (dBFS, both channels together).
+        public var threshold: Double
+        /// Seconds kept on each side of every active block, so onsets, tails and the
+        /// crossfades around them come from fully overlapped chunks.
+        public var margin: Double
+        public init(threshold: Double = -60, margin: Double = 2) { self.threshold = threshold; self.margin = margin }
+        /// −60 dBFS and two seconds of margin: measured to leave the vocal regions as the
+        /// full run makes them (see CLAUDE.md).
+        public static let standard = Skipping()
+    }
+
     public let configuration: Configuration
     public var sources: [String] { configuration.sources }
     public let url: URL
     public let verifying: Bool
+    public let skipping: Skipping?
     /// How many chunks verification caught and recomputed, for reporting.
     public var recomputedChunks: Int { recomputed.withLock { $0 } }
+    /// How many chunks ``skipping`` never ran, over every separation so far.
+    public var skippedChunks: Int { skipped.withLock { $0 } }
     private let recomputed = OSAllocatedUnfairLock(initialState: 0)
+    private let skipped = OSAllocatedUnfairLock(initialState: 0)
     private let function: InferenceFunction
     private let stft: RoFormerSTFT
-    private let baseWindow: [Float]
+    private let windows: [Fade: [Float]]
 
-    public init(contentsOf url: URL, configuration: Configuration = .fourStem, verifying: Bool = true) async throws {
+    /// - Parameters:
+    ///   - verifying: run every chunk twice and keep a result two runs agree on bit for bit.
+    ///   - skipping: run every `overlap`-th chunk first (they tile the recording), then only the
+    ///     chunks within ``Skipping/margin`` of a block where some stem is above
+    ///     ``Skipping/threshold``; the rest contribute silence. Nil (the default) runs every chunk,
+    ///     upstream's `demix`. Meant for vocal models: with a ``Configuration/residual`` the
+    ///     skipped regions' vocals are silence and the instrumental is the mix itself.
+    public init(contentsOf url: URL, configuration: Configuration = .fourStem, verifying: Bool = true,
+                skipping: Skipping? = nil) async throws {
         guard FileManager.default.fileExists(atPath: url.path) else { throw VocalIsolationError.modelNotFound(url.path) }
         guard let stft = RoFormerSTFT(hop: configuration.hop) else { throw VocalIsolationError.dspSetupFailed }
         self.url = url
         self.configuration = configuration
-        self.baseWindow = Self.fadeWindow(chunk: configuration.chunk, fade: configuration.fade)
+        let base = Self.fadeWindow(chunk: configuration.chunk, fade: configuration.fade)
+        var noFadeIn = base, noFadeOut = base
+        for n in 0..<configuration.fade { noFadeIn[n] = 1; noFadeOut[configuration.chunk - configuration.fade + n] = 1 }
+        self.windows = [.both: base, .noFadeIn: noFadeIn, .noFadeOut: noFadeOut]
         self.stft = stft
         self.verifying = verifying
+        self.skipping = skipping
         var options = SpecializationOptions(preferredComputeUnitKind: .gpu)
         options.expectFrequentReshapes = true
         let model: AIModel
@@ -136,6 +166,11 @@ public final class RoFormerSeparator: Sendable {
             throw VocalIsolationError.modelUnavailable("no main function in \(url.lastPathComponent)")
         }
         self.function = function
+        // A wrong asset for the configuration would otherwise fail on the first chunk.
+        guard case .ndArray(let x) = function.descriptor.inputDescriptor(of: "x"),
+              x.shape == [1, configuration.frames, RoFormerSTFT.width] else {
+            throw VocalIsolationError.modelUnavailable("\(url.lastPathComponent) does not take x [1, \(configuration.frames), \(RoFormerSTFT.width)]: is it \(configuration.assetName)?")
+        }
     }
 
     // MARK: - Whole recordings
@@ -167,6 +202,37 @@ public final class RoFormerSeparator: Sendable {
         return try await separate(channels, sampleRate: rate, progress: progress)
     }
 
+    /// Which fades a chunk's window keeps: upstream decides per batch of `batch_size`.
+    enum Fade: Hashable { case both, noFadeIn, noFadeOut }
+
+    /// One chunk of `demix`: where it starts in the padded mix, how much of it is audio, its window.
+    struct Planned: Equatable { let start: Int; let length: Int; let fade: Fade }
+
+    /// Upstream's chunk walk over a padded mix of `length` samples, with each batch's fade rule.
+    static func plan(_ c: Configuration, length: Int) -> [Planned] {
+        var plan: [Planned] = [], pending: [(start: Int, length: Int)] = []
+        var i = 0
+        while i < length {
+            pending.append((i, min(c.chunk, length - i)))
+            i += c.step
+            if pending.count >= c.batchSize || i >= length {
+                // First batch: no fade-in if it holds one chunk. Last batch: no fade-out.
+                let fade: Fade = i - c.step == 0 ? .noFadeIn : i >= length ? .noFadeOut : .both
+                plan += pending.map { Planned(start: $0.start, length: $0.length, fade: fade) }
+                pending.removeAll()
+            }
+        }
+        return plan
+    }
+
+    /// The chunks a first pass runs when skipping: every `overlap`-th, and the last, so
+    /// that together they cover every sample.
+    static func coarse(_ plan: [Planned], overlap: Int) -> [Int] {
+        var picked = Array(stride(from: 0, to: plan.count, by: overlap))
+        if picked.last != plan.count - 1 { picked.append(plan.count - 1) }
+        return picked
+    }
+
     /// Upstream's `demix` in generic mode at 44.1 kHz: `[stem][channel][sample]`.
     public func separateAt44k(_ stereo: [[Float]], progress: ((Double) -> Void)? = nil) async throws -> [[[Float]]] {
         let c = configuration
@@ -175,43 +241,71 @@ public final class RoFormerSeparator: Sendable {
         let mix = padded ? stereo.map { DemucsSTFT.reflectPadded($0, left: c.border, right: c.border) } : stereo
         let length = mix[0].count
         let S = c.sources.count
+        let plan = Self.plan(c, length: length)
         var result = [[[Float]]](repeating: [[Float]](repeating: [Float](repeating: 0, count: length), count: 2), count: S)
         var counter = [Float](repeating: 0, count: length)
-        let base = baseWindow
-        var batch: [(start: Int, length: Int, input: [[Float]])] = []
-        var i = 0
-        let total = (length + c.step - 1) / c.step
-        var done = 0
-        while i < length {
-            let chunkLength = min(c.chunk, length - i)
-            let part = mix.map { ch -> [Float] in
-                let slice = Array(ch[i..<(i + chunkLength)])
-                if chunkLength == c.chunk { return slice }
+
+        func input(_ p: Planned) -> [[Float]] {
+            mix.map { ch -> [Float] in
+                let slice = Array(ch[p.start..<(p.start + p.length)])
+                if p.length == c.chunk { return slice }
                 // Longer than half a chunk: reflect-padded on the right; else zeros.
-                return chunkLength > c.chunk / 2 ? DemucsSTFT.reflectPadded(slice, left: 0, right: c.chunk - chunkLength)
-                                                : slice + [Float](repeating: 0, count: c.chunk - chunkLength)
-            }
-            batch.append((i, chunkLength, part))
-            i += c.step
-            if batch.count >= c.batchSize || i >= length {
-                var window = base
-                if i - c.step == 0 { for n in 0..<c.fade { window[n] = 1 } }               // first chunk: no fade-in
-                else if i >= length { for n in (c.chunk - c.fade)..<c.chunk { window[n] = 1 } }   // last batch: no fade-out
-                for item in batch {
-                    try Task.checkCancellation()
-                    let stems = try await separateChunk(item.input)
-                    for s in 0..<S {
-                        for ch in 0..<2 {
-                            for n in 0..<item.length { result[s][ch][item.start + n] += stems[s][ch][n] * window[n] }
-                        }
-                    }
-                    for n in 0..<item.length { counter[item.start + n] += window[n] }
-                    done += 1
-                    progress?(Double(done) / Double(total))
-                }
-                batch.removeAll()
+                return p.length > c.chunk / 2 ? DemucsSTFT.reflectPadded(slice, left: 0, right: c.chunk - p.length)
+                                              : slice + [Float](repeating: 0, count: c.chunk - p.length)
             }
         }
+
+        // Which chunks run. Their outputs wait here until accumulated, in plan order.
+        var outputs: [Int: [[[Float]]]] = [:]
+        var runs = [Bool](repeating: true, count: plan.count)
+        var total = plan.count, done = 0
+        if let skipping, c.overlap > 1 {
+            let first = Self.coarse(plan, overlap: c.overlap)
+            for j in first {
+                try Task.checkCancellation()
+                outputs[j] = try await separateChunk(input(plan[j]))
+                done += 1
+                progress?(Double(done) / Double(total))
+            }
+            let active = Self.activeChunks(plan, outputs: outputs, length: length, skipping: skipping)
+            for j in plan.indices where !active[j] { runs[j] = false }
+            for j in first where !active[j] { outputs[j] = nil }       // ran, but heard nothing: silence
+            let neverRun = plan.indices.filter { !active[$0] && outputs[$0] == nil && !first.contains($0) }.count
+            skipped.withLock { $0 += neverRun }
+            total = plan.count - neverRun
+        }
+
+        var next = 0                              // the first chunk not yet accumulated
+        func accumulate(through last: Int) {
+            while next <= last {
+                let p = plan[next]
+                let window = windows[p.fade]!
+                if runs[next], let stems = outputs.removeValue(forKey: next) {
+                    for s in 0..<S {
+                        for ch in 0..<2 {
+                            stems[s][ch].withUnsafeBufferPointer { sp in
+                                result[s][ch].withUnsafeMutableBufferPointer { rp in
+                                    for n in 0..<p.length { rp[p.start + n] += sp[n] * window[n] }
+                                }
+                            }
+                        }
+                    }
+                }
+                // A skipped chunk is a chunk of silence: its window still counts.
+                for n in 0..<p.length { counter[p.start + n] += window[n] }
+                next += 1
+            }
+        }
+
+        for j in plan.indices where runs[j] && outputs[j] == nil {
+            try Task.checkCancellation()
+            outputs[j] = try await separateChunk(input(plan[j]))
+            done += 1
+            progress?(Double(done) / Double(total))
+            accumulate(through: j)
+        }
+        accumulate(through: plan.count - 1)
+
         for s in 0..<S {
             for ch in 0..<2 {
                 for n in 0..<length {
@@ -224,6 +318,36 @@ public final class RoFormerSeparator: Sendable {
             return result.map { $0.map { Array($0[c.border..<(c.border + originalLength)]) } }
         }
         return result
+    }
+
+    /// From the first pass's outputs: which chunks lie within the margin of a block where
+    /// some stem is above the threshold. A first-pass chunk with none is dropped too.
+    static func activeChunks(_ plan: [Planned], outputs: [Int: [[[Float]]]], length: Int, skipping: Skipping) -> [Bool] {
+        let block = 4_410                          // 0.1 s
+        let blocks = (length + block - 1) / block
+        var loud = [Bool](repeating: false, count: blocks)
+        let floor = pow(10, skipping.threshold / 20)
+        for (j, stems) in outputs {
+            let p = plan[j]
+            var b = p.start / block
+            while b * block < p.start + p.length {
+                let lo = max(b * block, p.start) - p.start, hi = min((b + 1) * block, p.start + p.length) - p.start
+                for stem in stems where !loud[b] {
+                    var sum = 0.0
+                    for ch in 0..<2 { for n in lo..<hi { let v = Double(stem[ch][n]); sum += v * v } }
+                    if (sum / Double(2 * (hi - lo))).squareRoot() > floor { loud[b] = true }
+                }
+                b += 1
+            }
+        }
+        let reach = Int((skipping.margin * Self.sampleRate).rounded())
+        // Prefix counts of loud blocks: a chunk is active if its span ± margin holds one.
+        var prefix = [Int](repeating: 0, count: blocks + 1)
+        for b in 0..<blocks { prefix[b + 1] = prefix[b] + (loud[b] ? 1 : 0) }
+        return plan.map { p in
+            let first = max(0, p.start - reach) / block, last = min(blocks - 1, (p.start + p.length - 1 + reach) / block)
+            return prefix[last + 1] - prefix[first] > 0
+        }
     }
 
     // MARK: - One chunk

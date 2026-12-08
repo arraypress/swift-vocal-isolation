@@ -5,7 +5,7 @@
 """BS-RoFormer SW (six stems: bass, drums, other, vocals, guitar, piano) → stems-bs_roformer_sw-float32.aimodel,
 built locally from the pinned Hugging Face mirror and installed for this user only.
 
-    uv run Tools/export_roformer_sw.py [--msst <checkout>] [--install] [--check] [--taps] [--cache ~/.cache/stems-sw]
+    uv run Tools/export_roformer_sw.py [--msst <checkout>] [--install] [--check] [--taps] [--precision float32|float16] [--cache ~/.cache/stems-sw]
 
 LICENCE UNKNOWN. The checkpoint (jarredou's `BS-Rofo-SW-Fixed`, mirrored byte for byte at
 FractalSurfer/BS-RoFormer-SW-6stem after the original account was deleted) declares no licence,
@@ -33,6 +33,7 @@ ap.add_argument("--cache", default=str(Path.home() / ".cache" / "stems-sw"))
 ap.add_argument("--msst", default=None, help="ZFTurbo/Music-Source-Separation-Training checkout (else $MSST_DIR or Tools/_ref/mss)")
 ap.add_argument("--install", action="store_true"); ap.add_argument("--check", action="store_true"); ap.add_argument("--taps", action="store_true")
 ap.add_argument("--out", default=str(HERE / "exports"))
+ap.add_argument("--precision", choices=["float32", "float16"], default="float32")
 args = ap.parse_args()
 
 def sha256(path):
@@ -60,5 +61,6 @@ cmd = ["uv", "run", str(HERE / "export_roformer.py"), "--config", str(cache / "B
        "--checkpoint", str(cache / "BS-Rofo-SW-Fixed.ckpt"), "--msst", msst, "--out", args.out, "--name", "bs_roformer_sw",
        "--license", "unknown (local use only; do not redistribute)",
        "--author", "weights BS-Rofo-SW-Fixed (jarredou; licence unknown), via the FractalSurfer mirror"]
+cmd += ["--precision", args.precision]
 cmd += [f for f, on in (("--install", args.install), ("--check", args.check), ("--taps", args.taps)) if on]
 sys.exit(subprocess.call(cmd))

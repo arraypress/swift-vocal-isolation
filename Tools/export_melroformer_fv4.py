@@ -6,7 +6,7 @@
 stems-mel_roformer_fv4-float32.aimodel, built locally from the pinned Hugging Face revision and
 installed for this user only.
 
-    uv run Tools/export_melroformer_fv4.py [--msst <checkout>] [--install] [--check] [--taps] [--keep]
+    uv run Tools/export_melroformer_fv4.py [--msst <checkout>] [--install] [--check] [--taps] [--precision float32|float16] [--keep]
         [--cache ~/.cache/stems-fv4]
 
 LICENCE UNKNOWN. GaboxR67/MelBandRoformers carries no licence and no model card, so the asset is
@@ -41,6 +41,7 @@ ap.add_argument("--msst", default=None, help="ZFTurbo/Music-Source-Separation-Tr
 ap.add_argument("--install", action="store_true"); ap.add_argument("--check", action="store_true"); ap.add_argument("--taps", action="store_true")
 ap.add_argument("--keep", action="store_true", help="keep the 913 MB checkpoint in the cache afterwards")
 ap.add_argument("--out", default=str(HERE / "exports"))
+ap.add_argument("--precision", choices=["float32", "float16"], default="float32")
 args = ap.parse_args()
 
 def sha256(path):
@@ -69,6 +70,7 @@ cmd = ["uv", "run", str(HERE / "export_roformer.py"), "--model-type", "mel_band_
        "--msst", msst, "--out", args.out, "--name", "mel_roformer_fv4",
        "--license", "unknown (personal use only; do not redistribute)",
        "--author", "weights voc_fv4 by Gabox (GaboxR67/MelBandRoformers; no licence declared)"]
+cmd += ["--precision", args.precision]
 cmd += [f for f, on in (("--install", args.install), ("--check", args.check), ("--taps", args.taps)) if on]
 status = subprocess.call(cmd)
 if status == 0 and not args.keep:

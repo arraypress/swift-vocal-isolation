@@ -174,6 +174,26 @@ Parity on a 20-second clip against MSST's `demix` at `num_overlap` 8 (CPU, float
 graph is bit-equal to `model(chunk)` and the asset's mask 110 dB against torch; through Swift on
 the GPU, each of 34 chunks 124–143 dB and the whole clip 142 dB PSNR / 122 dB SDR.
 
+**Skipping what has no voice** (1.6.0): `RoFormerSeparator(contentsOf:configuration:verifying:skipping: .standard)`
+runs every eighth chunk first — at overlap 8 they tile the song — and then only the chunks within
+two seconds of a tenth-of-a-second block where that first pass's vocal is above −60 dBFS. The
+others count as chunks of silence, so where nothing is sung the vocal is exactly zero and the
+instrumental exactly the mix. Every chunk that touches a voiced block runs, so the voiced regions
+come out bit for bit as the full run makes them. Off by default (nil is upstream's `demix`); the
+`stems` CLI turns it on for FV4. Measured on whole songs (unverified, so each chunk ran once): a trance track with no sung
+vocal (6:19, 393 chunks) went from 892 s to **82 s** — 343 chunks never ran, and the vocal
+differs from the full run's by −101 dBFS at most (instrumental 85 dB SDR); a vocal-heavy song
+(Angels, 3:56, 250 chunks) from 422 s to 386 s, 19 chunks skipped, its 172 voiced seconds
+identical and the rest within −105 dBFS.
+
+**Speed** (measured 2026-12-08): the model, one chunk at a time on the GPU, is all of the time;
+a 48 kHz input costs 0.3 s of resampling per eight minutes and the same chunks per second as
+44.1 kHz. GPU time per chunk varies 2–3× with the laptop's thermal state, which is what made long
+48 kHz tracks look slower. Batching chunks per GPU run was measured and rejected (no faster at
+batch 2, wrong at batch 4: the attention outgrows 4 GiB), and FV4 in float16
+(`--precision float16` in the exporters) is 1.4–1.7× faster but only 52–63 dB SDR from float32,
+so float32 stays the default.
+
 ## Requirements
 
 macOS 27 (Core AI for Demucs; the MDX path alone needed only 26), Swift 6.2. Core ML, Core AI and Accelerate (system frameworks); no
