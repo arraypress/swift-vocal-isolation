@@ -7,7 +7,11 @@
 //  BS-RoFormer (Lu, Wang, Kong, Hung — ByteDance, ICASSP 2024) on Core AI:
 //  ZFTurbo's MIT weights for drums, bass, other and vocals, or the SW
 //  checkpoint's six stems (adds guitar and piano; licence unknown, so its
-//  asset is built locally and never published). The
+//  asset is built locally and never published). Mel-Band RoFormer runs here
+//  too (Gabox's FV4 vocal model, likewise local only): its asset takes the
+//  same spectrogram and returns the mask in the same layout — the mel-band
+//  gather and the averaging of overlapping band masks are inside the graph —
+//  so only the configuration differs. The
 //  band-split transformer lives in the .aimodel at the model's chunk; the
 //  spectrogram, the complex mask, the inverse and the chunked inference are
 //  upstream's `demix` line for line — chunks at a 50% step,
@@ -21,10 +25,11 @@ import Foundation
 import os
 
 /// Stems from a stereo mix, with BS-RoFormer: four (the MUSDB model) or six
-/// (SW, with guitar and piano) — see ``Configuration``.
+/// (SW, with guitar and piano); or vocals and instrumental with Mel-Band
+/// RoFormer FV4 — see ``Configuration``.
 public final class RoFormerSeparator: Sendable {
 
-    /// One BS-RoFormer checkpoint: its asset, stems and the YAML's inference values.
+    /// One RoFormer checkpoint: its asset, stems and the YAML's inference values.
     public struct Configuration: Sendable, Equatable {
         public let assetName: String
         /// The output order of the checkpoint's `training.instruments`.
@@ -37,6 +42,26 @@ public final class RoFormerSeparator: Sendable {
         public let overlap: Int
         /// `config.inference.batch_size`: how many chunks share one fade decision.
         public let batchSize: Int
+        /// A stem the model does not predict but the separation adds as the mix minus
+        /// every predicted stem (MSST `inference.py --extract_instrumental`), at the
+        /// input's own rate. Nil: only the model's stems.
+        public let residual: String?
+
+        init(assetName: String, sources: [String], chunk: Int, hop: Int, overlap: Int, batchSize: Int, residual: String? = nil) {
+            precondition(overlap >= 1 && overlap <= chunk, "num_overlap is 1 … chunk")
+            self.assetName = assetName; self.sources = sources; self.chunk = chunk; self.hop = hop
+            self.overlap = overlap; self.batchSize = batchSize; self.residual = residual
+        }
+
+        /// The same checkpoint at another `num_overlap` (step = chunk / overlap): more is
+        /// smoother and proportionally slower. 1 means no overlap at all.
+        public func overlapping(_ overlap: Int) -> Configuration {
+            Configuration(assetName: assetName, sources: sources, chunk: chunk, hop: hop,
+                          overlap: overlap, batchSize: batchSize, residual: residual)
+        }
+
+        /// The stems a separation returns: the model's, then ``residual``.
+        public var outputs: [String] { sources + (residual.map { [$0] } ?? []) }
 
         public var step: Int { chunk / overlap }
         public var fade: Int { chunk / 10 }
@@ -56,6 +81,16 @@ public final class RoFormerSeparator: Sendable {
         public static let sixStem = Configuration(
             assetName: "stems-bs_roformer_sw-float32.aimodel", sources: ["bass", "drums", "other", "vocals", "guitar", "piano"],
             chunk: 588_800, hop: 512, overlap: 2, batchSize: 1)
+
+        /// Gabox's Mel-Band RoFormer vocal model FV4 (`voc_fv4.ckpt` with `voc_gabox.yaml`;
+        /// no licence declared — personal use only, never published): vocals, plus the
+        /// instrumental as mix − vocals. 8-second chunks, hop 441, batches of one. The YAML
+        /// says `num_overlap: 1`; the default here is 8, the overlap FV4 is run at by its
+        /// users (UVR's "overlap" is this `num_overlap`) — see ``overlapping(_:)``.
+        /// Built by `Tools/export_melroformer_fv4.py`.
+        public static let melVocalsFV4 = Configuration(
+            assetName: "stems-mel_roformer_fv4-float32.aimodel", sources: ["vocals"],
+            chunk: 352_800, hop: 441, overlap: 8, batchSize: 1, residual: "instrumental")
     }
 
     /// The four-stem model's asset, the default configuration.
@@ -67,7 +102,7 @@ public final class RoFormerSeparator: Sendable {
     public struct Stems: Sendable {
         public let stems: [[[Float]]]
         public let sampleRate: Double
-        /// The names of ``stems``, in order.
+        /// The names of ``stems``, in order: the configuration's ``Configuration/outputs``.
         public let sources: [String]
         public subscript(_ name: String) -> [[Float]]? { sources.firstIndex(of: name).map { stems[$0] } }
     }
@@ -116,7 +151,15 @@ public final class RoFormerSeparator: Sendable {
                 return Array(back.prefix(first.count)) + [Float](repeating: 0, count: max(0, first.count - back.count))
             } }
         }
-        return Stems(stems: stems, sampleRate: sampleRate, sources: sources)
+        if configuration.residual != nil {
+            let input = channels.count >= 2 ? [channels[0], channels[1]] : [channels[0], channels[0]]
+            stems.append((0..<2).map { ch in
+                var rest = input[ch]
+                for stem in stems { for n in rest.indices { rest[n] -= stem[ch][n] } }
+                return rest
+            })
+        }
+        return Stems(stems: stems, sampleRate: sampleRate, sources: configuration.outputs)
     }
 
     public func separate(contentsOf url: URL, progress: ((Double) -> Void)? = nil) async throws -> Stems {

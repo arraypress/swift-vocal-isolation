@@ -3,15 +3,24 @@
 # dependencies = ["torch==2.13.0", "numpy", "coreai-torch==0.4.2", "coreai-core==1.0.0b2", "einops", "rotary-embedding-torch", "beartype", "ml_collections", "omegaconf", "pyyaml", "soundfile", "librosa"]
 # ///
 """BS-RoFormer (Lu, Wang, Kong, Hung — ByteDance, ICASSP 2024; implementation lucidrains, MIT;
-weights ZFTurbo, MIT) → stems-bs_roformer-float32.aimodel.
+weights ZFTurbo, MIT) → stems-bs_roformer-float32.aimodel; with `--model-type mel_band_roformer`,
+Mel-Band RoFormer (Wang, Lu, Won — ByteDance, 2023; same implementation).
 
     uv run Tools/export_roformer.py --config <yaml> --checkpoint <ckpt> [--msst <checkout>] [--out Tools/exports] [--install]
-        [--name bs_roformer] [--license MIT --author …] [--check] [--taps]
+        [--model-type bs_roformer|mel_band_roformer] [--name bs_roformer] [--license MIT --author …] [--check] [--taps]
 
 `--check` runs the saved asset (Core AI's Python runtime) on the test chunk and prints the mask's
 SNR against torch; `--taps` also exports a debug asset whose outputs are the band split, every
 layer and the final norm, and prints each one's SNR against torch — the per-layer parity. The
-six-stem SW checkpoint goes through `export_roformer_sw.py`, which fetches and pins it first.
+six-stem SW checkpoint goes through `export_roformer_sw.py`, Gabox's Mel-Band vocal model FV4
+through `export_melroformer_fv4.py`; both fetch and pin the checkpoint first.
+
+Mel-Band RoFormer has the same outside: the asset still takes the full 'b t (f s c)' spectrogram
+and returns the mask in the same full layout, so the Swift side is the BS-RoFormer code. Inside,
+the graph gathers the mel bands' (overlapping) bins with `freq_indices` before the band split and
+averages the overlapping masks back onto the bins — upstream's complex `scatter_add_` / count, done
+on the real and imaginary planes together (complex addition is componentwise) and as gathers,
+because Core AI has no accumulating scatter.
 
 The asset holds the network between the spectrogram and the mask at the model's chunk
 (485,100 samples → 1,101 frames): input `x` [1, 1101, 4100] = the STFT laid out as
@@ -31,6 +40,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--config", required=True); ap.add_argument("--checkpoint", required=True)
 ap.add_argument("--msst", default=os.environ.get("MSST_DIR") or str(HERE.parent.parent / "Music-Source-Separation-Training"))
 ap.add_argument("--out", default=str(HERE / "exports")); ap.add_argument("--name", default="bs_roformer")
+ap.add_argument("--model-type", default="bs_roformer", choices=["bs_roformer", "mel_band_roformer"])
 ap.add_argument("--install", action="store_true"); ap.add_argument("--clip", help="a wav to assert equality on (else noise)")
 ap.add_argument("--license", default="MIT"); ap.add_argument("--author", default="weights ZFTurbo (MIT)")
 ap.add_argument("--check", action="store_true", help="run the saved asset and compare its mask to torch")
@@ -41,13 +51,15 @@ from utils.settings import get_model_from_config
 import coreai_torch
 from coreai.runtime import AIModelAssetMetadata
 
-model, config = get_model_from_config("bs_roformer", args.config)
+MEL = args.model_type == "mel_band_roformer"
+model, config = get_model_from_config(args.model_type, args.config)
 sd = torch.load(args.checkpoint, map_location="cpu")
 for key in ("state", "state_dict"):
     if key in sd: sd = sd[key]
 print("load:", model.load_state_dict(sd, strict=False), flush=True)
 model.eval()
 assert not model.skip_connection and all(len(b) == 2 for b in model.layers), "only the plain time/freq block layout is exported"
+assert not MEL or not model.match_input_audio_length, "istft length is the chunk's"
 L = int(config.audio.chunk_size); hop = model.stft_kwargs["hop_length"]; nfft = model.stft_kwargs["n_fft"]
 T = 1 + L // hop; F = nfft // 2 + 1; S_ = model.audio_channels; N = len(model.mask_estimators)
 print(f"{args.name}: chunk {L}, frames {T}, bins {F}, channels {S_}, stems {N}, dim {config.model.dim} depth {config.model.depth}, params {sum(p.numel() for p in model.parameters())/1e6:.1f} M, zero_dc {model.zero_dc}", flush=True)
@@ -55,18 +67,41 @@ print(f"{args.name}: chunk {L}, frames {T}, bins {F}, channels {S_}, stems {N}, 
 class Core(nn.Module):
     """Upstream forward from the band-split input to the mask, verbatim. With `taps`, also
     returns the band split, each layer's output and the final norm, for per-layer parity."""
-    def __init__(self, m, taps=False): super().__init__(); self.m = m; self.taps = taps
+    def __init__(self, m, taps=False):
+        super().__init__(); self.m = m; self.taps = taps
+        if MEL:
+            self.register_buffer("idx", m.freq_indices.clone(), persistent=False)         # into (f s)
+            # Core AI has no accumulating scatter (index_add / scatter_add lower to index_put
+            # with accumulate), so the averaging gathers instead: for each (f s) bin, the
+            # positions in the band-split mask that land on it, ascending — upstream's
+            # scatter_add_ order — padded with a zero entry at NSEL. 0 + a + b + 0 is a + b.
+            nsel, fs = m.freq_indices.numel(), int(m.num_bands_per_freq.numel() * m.audio_channels)
+            sources = [[] for _ in range(fs)]
+            for j, f in enumerate(m.freq_indices.tolist()): sources[f].append(j)
+            k = max(len(js) for js in sources)
+            self.register_buffer("src", torch.tensor([[js[r] if r < len(js) else nsel for js in sources] for r in range(k)]), persistent=False)
+            denom = m.num_bands_per_freq.repeat_interleave(m.audio_channels).float()      # 'f -> (f r)'
+            self.register_buffer("denom", denom.clamp(min=1e-8).view(1, 1, 1, -1, 1), persistent=False)
     def forward(self, x):                                   # [b, t, (f s c)]
         m = self.m; seen = []
+        if MEL:                                             # stft_repr[:, freq_indices] → 'b t (f c)'
+            b, t, w = x.shape
+            x = torch.index_select(x.reshape(b, t, w // 2, 2), 2, self.idx).reshape(b, t, -1)
         x = m.band_split(x); seen.append(x)
         for time_transformer, freq_transformer in m.layers:
             x = rearrange(x, 'b t f d -> b f t d'); x, ps = pack([x], '* t d'); x = time_transformer(x); x, = unpack(x, ps, '* t d')
             x = rearrange(x, 'b f t d -> b t f d'); x, ps = pack([x], '* f d'); x = freq_transformer(x); x, = unpack(x, ps, '* f d')
             seen.append(x)
-        x = m.final_norm(x); seen.append(x)
+        if hasattr(m, "final_norm"): x = m.final_norm(x); seen.append(x)   # Mel-Band has none
         mask = torch.stack([fn(x) for fn in m.mask_estimators], dim=1)   # [b, n, t, (f c)]
+        if MEL:                                             # masks averaged over the bands sharing a bin
+            b, n, t, _ = mask.shape
+            mask = torch.cat([mask.reshape(b, n, t, -1, 2), torch.zeros(b, n, t, 1, 2, dtype=mask.dtype)], dim=3)
+            summed = torch.zeros(b, n, t, self.src.shape[1], 2, dtype=mask.dtype)
+            for row in self.src: summed = summed + torch.index_select(mask, 3, row)
+            mask = (summed / self.denom).reshape(b, n, t, -1)   # [b, n, t, (f s c)]
         return (mask, *seen) if self.taps else mask
-    def tap_names(self): return ["mask", "band_split"] + [f"layer{i}" for i in range(len(self.m.layers))] + ["final_norm"]
+    def tap_names(self): return ["mask", "band_split"] + [f"layer{i}" for i in range(len(self.m.layers))] + (["final_norm"] if hasattr(self.m, "final_norm") else [])
 
 core = Core(model).eval()
 def spectrogram(chunk):                                     # chunk [1, 2, L] → x [1, T, (f s c)], and the complex STFT
@@ -94,8 +129,11 @@ else:
 with torch.no_grad():
     x, rep = spectrogram(chunk)
     ours = finish(core(x), rep, L); theirs = model(chunk)
+    if theirs.ndim == 3: theirs = theirs.unsqueeze(1)       # one stem: upstream drops the stem axis
 print(f"Core + STFT/mask/iSTFT vs model(chunk): max |diff| {(ours - theirs).abs().max():.2e} (equal: {torch.equal(ours, theirs)})", flush=True)
-assert torch.equal(ours, theirs)
+# Mel's averaging divides a complex sum by a real count upstream (complex division) and here per
+# plane: equal to rounding, not bit for bit.
+assert torch.equal(ours, theirs) if not MEL else torch.allclose(ours, theirs, rtol=0, atol=1e-5)
 
 def convert(module, output_names):
     t0 = time.time()
@@ -125,9 +163,10 @@ def snr(ref, got):
 t0 = time.time()
 program = convert(core, ['mask'])
 meta = AIModelAssetMetadata()
-meta.author = f"Lu, Wang, Kong, Hung (ByteDance) — BS-RoFormer; implementation lucidrains (MIT); {args.author}; Core AI export by VocalIsolation"
+arch = "Wang, Lu, Won (ByteDance) — Mel-Band RoFormer" if MEL else "Lu, Wang, Kong, Hung (ByteDance) — BS-RoFormer"
+meta.author = f"{arch}; implementation lucidrains (MIT); {args.author}; Core AI export by VocalIsolation"
 meta.license = args.license
-meta.model_description = f"BS-RoFormer {args.name}: x [1,{T},{2*S_*F}] = STFT as (f s c) per frame → mask [1,{N},{T},{2*S_*F}]; STFT (n_fft {nfft}, hop {hop}), complex mask, DC zeroing, iSTFT and chunking in the host. Stems {list(config.training.instruments)}."
+meta.model_description = f"{'Mel-Band' if MEL else 'BS'}-RoFormer {args.name}: x [1,{T},{2*S_*F}] = STFT as (f s c) per frame → mask [1,{N},{T},{2*S_*F}]; STFT (n_fft {nfft}, hop {hop}), complex mask, DC zeroing, iSTFT and chunking in the host. Stems {[config.training.target_instrument] if config.training.get('target_instrument') else list(config.training.instruments)}."
 meta.creation_date = int(time.time())
 out = Path(args.out) / f"stems-{args.name}-float32.aimodel"; out.parent.mkdir(parents=True, exist_ok=True)
 if out.exists(): shutil.rmtree(out)

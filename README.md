@@ -148,6 +148,32 @@ piano): mean 11.19 dB against 10.09 for the four-stem BS-RoFormer, 8.73 `htdemuc
 and 127.5 dB at the mask against torch; through Swift on the GPU, chunks 126–153 dB and whole
 clips 96–125 dB SDR on every stem against upstream's `demix`.
 
+## Vocals, local only: Mel-Band RoFormer FV4
+
+`RoFormerSeparator(contentsOf:configuration: .melVocalsFV4)` runs Gabox's Mel-Band RoFormer vocal
+model FV4 (`voc_fv4.ckpt` from [GaboxR67/MelBandRoformers](https://huggingface.co/GaboxR67/MelBandRoformers)
+with its `voc_gabox.yaml`; 228M parameters, dim 384, depth 6, 60 mel bands) — community listening
+rates it the fullest vocal, keeping the air other models cut. It predicts the vocal; the
+separation adds `instrumental` = mix − vocal at the input's own rate (MSST's
+`--extract_instrumental`), so `stems.sources` is `["vocals", "instrumental"]` and the two sum
+back to the input. **No licence is declared, so the asset is never published** —
+`uv run Tools/export_melroformer_fv4.py --install` fetches the checkpoint pinned by sha256 into
+`~/.cache/stems-fv4`, exports it, installs `stems-mel_roformer_fv4-float32.aimodel` (914 MB) for
+this user and deletes the checkpoint. Personal use only.
+
+Mel-Band RoFormer differs from BS-RoFormer inside the graph only: the asset takes the same
+'b t (f s c)' spectrogram and returns the mask in the same layout, gathering the mel bands'
+overlapping bins before the band split and averaging the overlapping band masks back onto the
+bins after (as gathers — Core AI has no accumulating scatter). Chunk 352,800, hop 441, batches of
+one. **Overlap**: the YAML's `num_overlap: 1` is no overlap — upstream's fade window then zeroes
+the samples at every chunk boundary — and FV4's users run it at 8–16 (UVR's "overlap" is this
+`num_overlap`), so the default is **8**; `.melVocalsFV4.overlapping(16)` (or `(2)`, faster) changes
+it. The cost is linear: at 8 every second of audio is in eight chunks.
+
+Parity on a 20-second clip against MSST's `demix` at `num_overlap` 8 (CPU, float32): the converted
+graph is bit-equal to `model(chunk)` and the asset's mask 110 dB against torch; through Swift on
+the GPU, each of 34 chunks 124–143 dB and the whole clip 142 dB PSNR / 122 dB SDR.
+
 ## Requirements
 
 macOS 27 (Core AI for Demucs; the MDX path alone needed only 26), Swift 6.2. Core ML, Core AI and Accelerate (system frameworks); no
@@ -166,4 +192,5 @@ pipeline test is skipped unless a local model is present.
 
 MIT — see [LICENSE](LICENSE).
 
-Bundled or downloaded models keep their own licences; see the notes above where a model is named.
+Bundled or downloaded models keep their own licences; see the notes above where a model is named,
+and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -89,6 +89,29 @@ The package floor is macOS 27 (Core AI); MDX via Core ML still works there.
   anything derived from it; `Tools/export_roformer_sw.py` rebuilds it from the
   sha256-pinned mirror. Parity tests read `STEMS_ROFORMER_SW_REFS` (written by
   `Tools/reference_roformer.py`) and `STEMS_ROFORMER_SW_TRACK`.
+- **Mel-Band RoFormer FV4** (Gabox's vocal model) is
+  `RoFormerSeparator.Configuration.melVocalsFV4`, added 2026-12-08 (1.5.0): the same
+  Swift code, because the asset keeps BS-RoFormer's outside — x
+  'b t (f s c)' in, mask 'b n t (f s c)' out. Inside, `export_roformer.py
+  --model-type mel_band_roformer` index_selects `freq_indices` before the band
+  split and averages overlapping band masks after. Core AI REFUSES
+  `index_add`/`scatter_add` (index_put accumulate), so the average is k
+  index_selects over a zero-padded mask, in upstream's ascending order — still
+  bit-equal to `model(chunk)`. Mel has no `final_norm`. Config is
+  `voc_gabox.yaml` (no FV4 YAML exists; python-audio-separator maps FV4 to the
+  identical file): chunk 352,800, hop 441, batch 1, **num_overlap 1 in the
+  YAML but 8 here** — 1 means step = chunk and the fade window's zero end
+  points give 0/0 → 0 samples at each boundary; 8 is what UVR/audio-separator
+  users run ("overlap" there is num_overlap). `Configuration.overlapping(_:)`
+  changes it. One stem (`target_instrument: Vocals`): `residual:
+  "instrumental"` makes `separate` append input − vocals at the input rate.
+  LICENCE NONE: never upload the asset; `Tools/export_melroformer_fv4.py`
+  rebuilds it (sha256-pinned revision) and deletes the 913 MB ckpt after.
+  Parity (20 s clip, overlap 8): chunks 124–143 dB, clip 142 dB PSNR / 122 dB
+  SDR. Refs: `reference_roformer.py --model-type mel_band_roformer
+  --num-overlap 8`, env `STEMS_MEL_ROFORMER_FV4_REFS`.
+- **RoFormerTests is `.serialized`**: run in parallel, three tests each loaded
+  a 0.9 GB asset onto the GPU at once and the process died with signal 11.
 - Test fixtures under `Fixtures/Demucs/` are reached with
   `Bundle.module.url(..., subdirectory: "Demucs")` — the `.copy` keeps the
   folder name, not the `Fixtures/` prefix.
