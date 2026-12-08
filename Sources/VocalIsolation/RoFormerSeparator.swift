@@ -4,11 +4,13 @@
 //
 //  Created by David Sherlock on 2026.
 //
-//  BS-RoFormer (Lu, Wang, Kong, Hung — ByteDance, ICASSP 2024) on Core AI,
-//  with the MIT weights ZFTurbo trained: drums, bass, other and vocals. The
+//  BS-RoFormer (Lu, Wang, Kong, Hung — ByteDance, ICASSP 2024) on Core AI:
+//  ZFTurbo's MIT weights for drums, bass, other and vocals, or the SW
+//  checkpoint's six stems (adds guitar and piano; licence unknown, so its
+//  asset is built locally and never published). The
 //  band-split transformer lives in the .aimodel at the model's chunk; the
 //  spectrogram, the complex mask, the inverse and the chunked inference are
-//  upstream's `demix` line for line — 11-second chunks at a 50% step,
+//  upstream's `demix` line for line — chunks at a 50% step,
 //  reflect padding by a border, a linear fade window whose first and last
 //  batches lose their fade-in and fade-out, sum over count. Batches are
 //  replayed as upstream forms them because the fade rule is per batch.
@@ -18,29 +20,60 @@ import CoreAI
 import Foundation
 import os
 
-/// Four stems from a stereo mix, with BS-RoFormer.
+/// Stems from a stereo mix, with BS-RoFormer: four (the MUSDB model) or six
+/// (SW, with guitar and piano) — see ``Configuration``.
 public final class RoFormerSeparator: Sendable {
 
-    public static let assetName = "stems-bs_roformer-float32.aimodel"
+    /// One BS-RoFormer checkpoint: its asset, stems and the YAML's inference values.
+    public struct Configuration: Sendable, Equatable {
+        public let assetName: String
+        /// The output order of the checkpoint's `training.instruments`.
+        public let sources: [String]
+        /// `config.audio.chunk_size`.
+        public let chunk: Int
+        /// `config.model.stft_hop_length`.
+        public let hop: Int
+        /// `config.inference.num_overlap`: the step is chunk / overlap.
+        public let overlap: Int
+        /// `config.inference.batch_size`: how many chunks share one fade decision.
+        public let batchSize: Int
+
+        public var step: Int { chunk / overlap }
+        public var fade: Int { chunk / 10 }
+        public var border: Int { chunk - step }
+        /// Spectrogram frames per chunk, the asset's fixed input length.
+        public var frames: Int { RoFormerSTFT.frames(forSamples: chunk, hop: hop) }
+
+        /// ZFTurbo's MUSDB18 model (`model_bs_roformer_ep_17_sdr_9.6568`, MIT): drums,
+        /// bass, other, vocals. 11-second chunks, hop 441, batches of two.
+        public static let fourStem = Configuration(
+            assetName: "stems-bs_roformer-float32.aimodel", sources: ["drums", "bass", "other", "vocals"],
+            chunk: 485_100, hop: 441, overlap: 2, batchSize: 2)
+
+        /// BS-RoFormer SW (`BS-Rofo-SW-Fixed`, licence unknown — local use only, never
+        /// published): bass, drums, other, vocals, guitar, piano. 13.35-second chunks,
+        /// hop 512, batches of one. Built by `Tools/export_roformer_sw.py`.
+        public static let sixStem = Configuration(
+            assetName: "stems-bs_roformer_sw-float32.aimodel", sources: ["bass", "drums", "other", "vocals", "guitar", "piano"],
+            chunk: 588_800, hop: 512, overlap: 2, batchSize: 1)
+    }
+
+    /// The four-stem model's asset, the default configuration.
+    public static let assetName = Configuration.fourStem.assetName
+    /// The four-stem model's stems, the default configuration.
+    public static let sources = Configuration.fourStem.sources
     public static let sampleRate = 44_100.0
-    public static let sources = ["drums", "bass", "other", "vocals"]
-    /// `config.audio.chunk_size`.
-    public static let chunk = 485_100
-    /// `config.inference.num_overlap`: the step is chunk / overlap.
-    public static let overlap = 2
-    public static let step = chunk / overlap
-    public static let fade = chunk / 10
-    public static let border = chunk - step
-    /// `config.inference.batch_size`: how many chunks share one fade decision.
-    public static let batchSize = 2
-    static let frames = RoFormerSTFT.frames(forSamples: chunk)   // 1101
 
     public struct Stems: Sendable {
         public let stems: [[[Float]]]
         public let sampleRate: Double
-        public subscript(_ name: String) -> [[Float]]? { RoFormerSeparator.sources.firstIndex(of: name).map { stems[$0] } }
+        /// The names of ``stems``, in order.
+        public let sources: [String]
+        public subscript(_ name: String) -> [[Float]]? { sources.firstIndex(of: name).map { stems[$0] } }
     }
 
+    public let configuration: Configuration
+    public var sources: [String] { configuration.sources }
     public let url: URL
     public let verifying: Bool
     /// How many chunks verification caught and recomputed, for reporting.
@@ -48,11 +81,14 @@ public final class RoFormerSeparator: Sendable {
     private let recomputed = OSAllocatedUnfairLock(initialState: 0)
     private let function: InferenceFunction
     private let stft: RoFormerSTFT
+    private let baseWindow: [Float]
 
-    public init(contentsOf url: URL, verifying: Bool = true) async throws {
+    public init(contentsOf url: URL, configuration: Configuration = .fourStem, verifying: Bool = true) async throws {
         guard FileManager.default.fileExists(atPath: url.path) else { throw VocalIsolationError.modelNotFound(url.path) }
-        guard let stft = RoFormerSTFT() else { throw VocalIsolationError.dspSetupFailed }
+        guard let stft = RoFormerSTFT(hop: configuration.hop) else { throw VocalIsolationError.dspSetupFailed }
         self.url = url
+        self.configuration = configuration
+        self.baseWindow = Self.fadeWindow(chunk: configuration.chunk, fade: configuration.fade)
         self.stft = stft
         self.verifying = verifying
         var options = SpecializationOptions(preferredComputeUnitKind: .gpu)
@@ -80,7 +116,7 @@ public final class RoFormerSeparator: Sendable {
                 return Array(back.prefix(first.count)) + [Float](repeating: 0, count: max(0, first.count - back.count))
             } }
         }
-        return Stems(stems: stems, sampleRate: sampleRate)
+        return Stems(stems: stems, sampleRate: sampleRate, sources: sources)
     }
 
     public func separate(contentsOf url: URL, progress: ((Double) -> Void)? = nil) async throws -> Stems {
@@ -90,33 +126,34 @@ public final class RoFormerSeparator: Sendable {
 
     /// Upstream's `demix` in generic mode at 44.1 kHz: `[stem][channel][sample]`.
     public func separateAt44k(_ stereo: [[Float]], progress: ((Double) -> Void)? = nil) async throws -> [[[Float]]] {
+        let c = configuration
         let originalLength = stereo[0].count
-        let padded = originalLength > 2 * Self.border && Self.border > 0
-        let mix = padded ? stereo.map { DemucsSTFT.reflectPadded($0, left: Self.border, right: Self.border) } : stereo
+        let padded = originalLength > 2 * c.border && c.border > 0
+        let mix = padded ? stereo.map { DemucsSTFT.reflectPadded($0, left: c.border, right: c.border) } : stereo
         let length = mix[0].count
-        let S = Self.sources.count
+        let S = c.sources.count
         var result = [[[Float]]](repeating: [[Float]](repeating: [Float](repeating: 0, count: length), count: 2), count: S)
         var counter = [Float](repeating: 0, count: length)
-        let base = Self.fadeWindow
+        let base = baseWindow
         var batch: [(start: Int, length: Int, input: [[Float]])] = []
         var i = 0
-        let total = (length + Self.step - 1) / Self.step
+        let total = (length + c.step - 1) / c.step
         var done = 0
         while i < length {
-            let chunkLength = min(Self.chunk, length - i)
+            let chunkLength = min(c.chunk, length - i)
             let part = mix.map { ch -> [Float] in
                 let slice = Array(ch[i..<(i + chunkLength)])
-                if chunkLength == Self.chunk { return slice }
+                if chunkLength == c.chunk { return slice }
                 // Longer than half a chunk: reflect-padded on the right; else zeros.
-                return chunkLength > Self.chunk / 2 ? DemucsSTFT.reflectPadded(slice, left: 0, right: Self.chunk - chunkLength)
-                                                   : slice + [Float](repeating: 0, count: Self.chunk - chunkLength)
+                return chunkLength > c.chunk / 2 ? DemucsSTFT.reflectPadded(slice, left: 0, right: c.chunk - chunkLength)
+                                                : slice + [Float](repeating: 0, count: c.chunk - chunkLength)
             }
             batch.append((i, chunkLength, part))
-            i += Self.step
-            if batch.count >= Self.batchSize || i >= length {
+            i += c.step
+            if batch.count >= c.batchSize || i >= length {
                 var window = base
-                if i - Self.step == 0 { for n in 0..<Self.fade { window[n] = 1 } }               // first chunk: no fade-in
-                else if i >= length { for n in (Self.chunk - Self.fade)..<Self.chunk { window[n] = 1 } }   // last batch: no fade-out
+                if i - c.step == 0 { for n in 0..<c.fade { window[n] = 1 } }               // first chunk: no fade-in
+                else if i >= length { for n in (c.chunk - c.fade)..<c.chunk { window[n] = 1 } }   // last batch: no fade-out
                 for item in batch {
                     try Task.checkCancellation()
                     let stems = try await separateChunk(item.input)
@@ -141,7 +178,7 @@ public final class RoFormerSeparator: Sendable {
             }
         }
         if padded {
-            return result.map { $0.map { Array($0[Self.border..<(Self.border + originalLength)]) } }
+            return result.map { $0.map { Array($0[c.border..<(c.border + originalLength)]) } }
         }
         return result
     }
@@ -150,7 +187,8 @@ public final class RoFormerSeparator: Sendable {
 
     /// The model on exactly one chunk: `[stem][channel][sample]`, verified by a second run when ``verifying``.
     public func separateChunk(_ mix: [[Float]]) async throws -> [[[Float]]] {
-        precondition(mix.count == 2 && mix[0].count == Self.chunk && mix[1].count == Self.chunk)
+        let L = configuration.chunk
+        precondition(mix.count == 2 && mix[0].count == L && mix[1].count == L)
         let (spec, frames) = stft.spectrogram(mix)
         var mask = try await network(spec, frames: frames)
         if verifying {
@@ -170,14 +208,14 @@ public final class RoFormerSeparator: Sendable {
             }
         }
         let width = RoFormerSTFT.width
-        return (0..<Self.sources.count).map { s in
-            stft.inverse(spectrogram: spec, mask: Array(mask[(s * frames * width)..<((s + 1) * frames * width)]), frames: frames, length: Self.chunk)
+        return (0..<sources.count).map { s in
+            stft.inverse(spectrogram: spec, mask: Array(mask[(s * frames * width)..<((s + 1) * frames * width)]), frames: frames, length: L)
         }
     }
 
     /// The mask the network returns for a spectrogram: `[stem][frames][width]` flat.
     private func network(_ spec: [Float], frames: Int) async throws -> [Float] {
-        var mask = NDArray(shape: [1, Self.sources.count, frames, RoFormerSTFT.width], scalarType: .float32)
+        var mask = NDArray(shape: [1, sources.count, frames, RoFormerSTFT.width], scalarType: .float32)
         var views = InferenceFunction.MutableViews()
         views.insert(mask.mutableRawView(), for: "mask")
         do {
@@ -190,7 +228,7 @@ public final class RoFormerSeparator: Sendable {
     }
 
     /// `_getWindowingArray(chunk, fade)`: linspace fade-in and fade-out, ones between.
-    static let fadeWindow: [Float] = {
+    static func fadeWindow(chunk: Int, fade: Int) -> [Float] {
         var w = [Float](repeating: 1, count: chunk)
         for n in 0..<fade {
             let ramp = Float(n) / Float(fade - 1)
@@ -198,5 +236,5 @@ public final class RoFormerSeparator: Sendable {
             w[chunk - fade + n] = 1 - ramp
         }
         return w
-    }()
+    }
 }

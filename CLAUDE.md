@@ -81,6 +81,14 @@ The package floor is macOS 27 (Core AI); MDX via Core ML still works there.
   hop 512, overlap 4). Core AI converted the transformer as is (RoPE, SDPA,
   RMSNorm via F.normalize, GLU) — no re-authoring; 96–110 dB per chunk is
   what eight layers of fp32 attention on the GPU give.
+- **BS-RoFormer SW (six stems)** is `RoFormerSeparator.Configuration.sixStem`:
+  the same code at chunk 588,800, hop **512** (the YAML's `audio.hop_length:
+  441` is dead — the model reads `model.stft_hop_length`), overlap 2, batch
+  size **1** (so every middle chunk keeps both fades). Stem order bass, drums,
+  other, vocals, guitar, piano. LICENCE UNKNOWN: never upload the asset or
+  anything derived from it; `Tools/export_roformer_sw.py` rebuilds it from the
+  sha256-pinned mirror. Parity tests read `STEMS_ROFORMER_SW_REFS` (written by
+  `Tools/reference_roformer.py`) and `STEMS_ROFORMER_SW_TRACK`.
 - Test fixtures under `Fixtures/Demucs/` are reached with
   `Bundle.module.url(..., subdirectory: "Demucs")` — the `.copy` keeps the
   folder name, not the `Fixtures/` prefix.

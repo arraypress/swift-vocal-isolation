@@ -5,7 +5,8 @@
 //  Created by David Sherlock on 2026.
 //
 //  BS-RoFormer's spectrogram and its way back, in vDSP: torch.stft with
-//  n_fft 2048, hop 441, a periodic Hann window, centre reflect padding and no
+//  n_fft 2048, the model's hop (441 for the four-stem MUSDB model, 512 for
+//  SW), a periodic Hann window, centre reflect padding and no
 //  normalisation, laid out per frame as (bin, channel, real/imaginary) — the
 //  'b t (f s c)' the band split reads — and torch.istft of the masked
 //  spectrogram with the DC bin zeroed, as upstream's forward does after the
@@ -20,12 +21,13 @@ import os
 final class RoFormerSTFT: Sendable {
 
     static let nFFT = 2048
-    static let hop = 441
     static let bins = nFFT / 2 + 1   // 1025, Nyquist kept
     static let channels = 2
     /// Values per frame in the model's layout: bins × channels × (re, im).
     static let width = bins * channels * 2
 
+    /// The hop between frames, `stft_hop_length` in the model's YAML.
+    let hop: Int
     private let window: [Float]
     private let windowSq: [Float]
     private let fwd: DFTSetup
@@ -33,7 +35,8 @@ final class RoFormerSTFT: Sendable {
     /// Shared by separations running at once, hence the lock.
     private let envelopes = OSAllocatedUnfairLock<[Int: [Float]]>(initialState: [:])
 
-    init?() {
+    init?(hop: Int) {
+        self.hop = hop
         var w = [Float](repeating: 0, count: Self.nFFT)
         for n in 0..<Self.nFFT { w[n] = Float(0.5 - 0.5 * cos(2 * Double.pi * Double(n) / Double(Self.nFFT))) }
         window = w
@@ -46,14 +49,15 @@ final class RoFormerSTFT: Sendable {
     deinit { vDSP_DFT_DestroySetup(inv.raw); vDSP_DFT_DestroySetup(fwd.raw) }
 
     /// 1 + samples / hop, torch.stft's frame count with centre padding.
-    static func frames(forSamples count: Int) -> Int { 1 + count / hop }
+    static func frames(forSamples count: Int, hop: Int) -> Int { 1 + count / hop }
+    func frames(forSamples count: Int) -> Int { Self.frames(forSamples: count, hop: hop) }
 
     // MARK: - Forward
 
     /// `[frames][width]`: for each frame, bins × (L, R) × (re, im).
     func spectrogram(_ channels: [[Float]]) -> (values: [Float], frames: Int) {
         let length = channels[0].count
-        let frames = Self.frames(forSamples: length)
+        let frames = frames(forSamples: length)
         var out = [Float](repeating: 0, count: frames * Self.width)
         var frameReal = [Float](repeating: 0, count: Self.nFFT)
         let frameImag = [Float](repeating: 0, count: Self.nFFT)
@@ -64,7 +68,7 @@ final class RoFormerSTFT: Sendable {
                 let padded = DemucsSTFT.reflectPadded(channels[ch], left: Self.nFFT / 2, right: Self.nFFT / 2)
                 padded.withUnsafeBufferPointer { pp in
                     for t in 0..<frames {
-                        vDSP_vmul(pp.baseAddress! + t * Self.hop, 1, window, 1, &frameReal, 1, vDSP_Length(Self.nFFT))
+                        vDSP_vmul(pp.baseAddress! + t * hop, 1, window, 1, &frameReal, 1, vDSP_Length(Self.nFFT))
                         vDSP_DFT_Execute(fwd.raw, frameReal, frameImag, &outR, &outI)
                         let base = t * Self.width
                         for f in 0..<Self.bins {
@@ -85,7 +89,7 @@ final class RoFormerSTFT: Sendable {
         var envelope = [Float](repeating: 0, count: paddedLen)
         envelope.withUnsafeMutableBufferPointer { ep in
             for t in 0..<frames {
-                vDSP_vadd(ep.baseAddress! + t * Self.hop, 1, windowSq, 1, ep.baseAddress! + t * Self.hop, 1, vDSP_Length(Self.nFFT))
+                vDSP_vadd(ep.baseAddress! + t * hop, 1, windowSq, 1, ep.baseAddress! + t * hop, 1, vDSP_Length(Self.nFFT))
             }
         }
         let made = envelope
@@ -97,7 +101,7 @@ final class RoFormerSTFT: Sendable {
     /// layout), DC bin zeroed, `torch.istft(length:)` → stereo of `length` samples.
     func inverse(spectrogram spec: [Float], mask: [Float], frames: Int, length: Int, zeroDC: Bool = true) -> [[Float]] {
         precondition(spec.count == frames * Self.width && mask.count == frames * Self.width)
-        let paddedLen = (frames - 1) * Self.hop + Self.nFFT
+        let paddedLen = (frames - 1) * hop + Self.nFFT
         let centre = Self.nFFT / 2
         precondition(centre + length <= paddedLen)
         let env = envelope(frames: frames, paddedLen: paddedLen)
@@ -129,7 +133,7 @@ final class RoFormerSTFT: Sendable {
                             for k in Self.bins..<Self.nFFT { fullR[k] = fullR[Self.nFFT - k]; fullI[k] = -fullI[Self.nFFT - k] }
                             vDSP_DFT_Execute(inv.raw, fullR, fullI, &timeR, &timeI)
                             vDSP_vmul(timeR, 1, scaledWindow, 1, &tmp, 1, vDSP_Length(Self.nFFT))
-                            vDSP_vadd(rp.baseAddress! + t * Self.hop, 1, tmp, 1, rp.baseAddress! + t * Self.hop, 1, vDSP_Length(Self.nFFT))
+                            vDSP_vadd(rp.baseAddress! + t * hop, 1, tmp, 1, rp.baseAddress! + t * hop, 1, vDSP_Length(Self.nFFT))
                         }
                     }
                     var channel = [Float](repeating: 0, count: length)

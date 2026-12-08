@@ -132,6 +132,22 @@ anything audible, and repeatable run to run. The same run-twice verification app
 [huggingface.co/arraypress/stems-roformer](https://huggingface.co/arraypress/stems-roformer);
 `Tools/export_roformer.py` rebuilds it from ZFTurbo's config and checkpoint.
 
+## Six stems, local only: BS-RoFormer SW
+
+`RoFormerSeparator(contentsOf:configuration: .sixStem)` runs the BS-RoFormer SW checkpoint
+(`BS-Rofo-SW-Fixed`, 175M parameters, depth 12): bass, drums, other, vocals, **guitar, piano**.
+MVSEP Multisong SDR bass 14.6, drums 14.1, other 8.7, vocals 11.3. **Its licence is unknown, so the
+asset is never published** — `uv run Tools/export_roformer_sw.py --install` fetches the checkpoint
+from the FractalSurfer mirror pinned by sha256, exports it with `export_roformer.py` and installs
+`stems-bs_roformer_sw-float32.aimodel` (700 MB) for this user. Same Swift path as the four-stem
+model at its own YAML values: chunk 588,800, hop 512, step 50%, batches of one.
+
+Measured 2026-12-08 on four MUSDB18-HQ test tracks (whole-track SDR, SW's other = other + guitar +
+piano): mean 11.19 dB against 10.09 for the four-stem BS-RoFormer, 8.73 `htdemucs_ft` and 8.57
+`htdemucs`, ahead on every stem of every track. Parity: the converted graph 114–134 dB per layer
+and 127.5 dB at the mask against torch; through Swift on the GPU, chunks 126–153 dB and whole
+clips 96–125 dB SDR on every stem against upstream's `demix`.
+
 ## Requirements
 
 macOS 27 (Core AI for Demucs; the MDX path alone needed only 26), Swift 6.2. Core ML, Core AI and Accelerate (system frameworks); no
