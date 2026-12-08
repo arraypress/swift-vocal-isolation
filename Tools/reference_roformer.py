@@ -5,7 +5,7 @@
 """Upstream references for the RoFormer parity tests (`RoFormerTests`), any checkpoint.
 
     uv run Tools/reference_roformer.py --config <yaml> --checkpoint <ckpt> --refs <dir> name=clip.wav[@start+seconds] …
-        [--model-type bs_roformer|mel_band_roformer] [--num-overlap N]
+        [--model-type bs_roformer|mel_band_roformer] [--num-overlap N] [--tta]
 
 For each clip, upstream's `demix` (MSST `utils/model_utils.py`, generic mode, float32 on the CPU)
 runs on the clip and writes `<refs>/<name>/`:
@@ -13,6 +13,8 @@ runs on the clip and writes `<refs>/<name>/`:
   stems.f32           demix's output, [stems][2][samples]
   chunks/NN_in.f32    every chunk the model was called on, [2][chunk] — captured by a forward hook,
   chunks/NN_out.f32   and what the model returned for it, [stems][2][chunk]
+  stems_tta.f32       with --tta: MSST's `apply_tta` over demix's output (`inference.py --use_tta`:
+                      + the channel-swapped mix's stems swapped back, − the inverted mix's, ÷ 3)
 Point `STEMS_ROFORMER_REFS` (four stems) or `STEMS_ROFORMER_SW_REFS` (six) or `STEMS_MEL_ROFORMER_FV4_REFS` (Mel-Band FV4, written with
 `--model-type mel_band_roformer --num-overlap 8`, the Swift default) at `<refs>` and run
 `swift test --filter RoFormerTests`. `--num-overlap` overrides the YAML's `inference.num_overlap`.
@@ -27,11 +29,12 @@ ap.add_argument("--config", required=True); ap.add_argument("--checkpoint", requ
 ap.add_argument("--msst", default=os.environ.get("MSST_DIR") or str(HERE / "_ref" / "mss"))
 ap.add_argument("--model-type", default="bs_roformer", choices=["bs_roformer", "mel_band_roformer"])
 ap.add_argument("--num-overlap", type=int, default=None)
+ap.add_argument("--tta", action="store_true", help="also write stems_tta.f32 (MSST --use_tta)")
 ap.add_argument("clips", nargs="+")
 args = ap.parse_args()
 sys.path.insert(0, args.msst)
 from utils.settings import get_model_from_config
-from utils.model_utils import demix, prefer_target_instrument
+from utils.model_utils import demix, prefer_target_instrument, apply_tta
 
 model, config = get_model_from_config(args.model_type, args.config)
 if args.num_overlap: config.inference.num_overlap = args.num_overlap
@@ -65,3 +68,6 @@ for spec in args.clips:
             x[j].numpy().astype(np.float32).tofile(out / "chunks" / f"{n}_in.f32")
             o[j].numpy().astype(np.float32).tofile(out / "chunks" / f"{n}_out.f32")
     print(f"{name}: {y.shape[1]} samples, {sum(x.shape[0] for x, _ in calls)} chunks, stems {list(prefer_target_instrument(config))}, num_overlap {config.inference.num_overlap} → {out}", flush=True)
+    if args.tta:   # inference.py: apply_tta(config, model, mix, waveforms_orig, device, model_type, bigshifts)
+        tta = apply_tta(config, model, y, {k: v.copy() for k, v in res.items()}, torch.device("cpu"), args.model_type, bigshifts=1)
+        np.stack([tta[k] for k in prefer_target_instrument(config)]).astype(np.float32).tofile(out / "stems_tta.f32")

@@ -126,9 +126,11 @@ public final class RoFormerSeparator: Sendable {
     public let url: URL
     public let verifying: Bool
     public let skipping: Skipping?
+    /// Test-time augmentation: see ``RoFormerSeparator/init(contentsOf:configuration:verifying:skipping:augmenting:)``.
+    public let augmenting: Bool
     /// How many chunks verification caught and recomputed, for reporting.
     public var recomputedChunks: Int { recomputed.withLock { $0 } }
-    /// How many chunks ``skipping`` never ran, over every separation so far.
+    /// How many chunks ``skipping`` never ran, over every separation (and every augmented pass) so far.
     public var skippedChunks: Int { skipped.withLock { $0 } }
     private let recomputed = OSAllocatedUnfairLock(initialState: 0)
     private let skipped = OSAllocatedUnfairLock(initialState: 0)
@@ -143,8 +145,16 @@ public final class RoFormerSeparator: Sendable {
     ///     ``Skipping/threshold``; the rest contribute silence. Nil (the default) runs every chunk,
     ///     upstream's `demix`. Meant for vocal models: with a ``Configuration/residual`` the
     ///     skipped regions' vocals are silence and the instrumental is the mix itself.
+    ///   - augmenting: test-time augmentation, MSST's `--use_tta` (`apply_tta`): separate the mix,
+    ///     the mix with its channels swapped and the mix with its polarity inverted, swap and
+    ///     invert those results back, and average the three — three times the model time. With
+    ///     ``skipping``, the gate is decided once, on the plain mix's first pass, and the two
+    ///     augmented passes run exactly the chunks that pass kept, so the voiced regions are the
+    ///     ungated average bit for bit and the rest stays silence. A ``Configuration/residual`` is
+    ///     the input minus the averaged stems, as MSST's `--extract_instrumental` after TTA: the
+    ///     outputs still sum to the input. False (the default) is one pass, as 1.6.0.
     public init(contentsOf url: URL, configuration: Configuration = .fourStem, verifying: Bool = true,
-                skipping: Skipping? = nil) async throws {
+                skipping: Skipping? = nil, augmenting: Bool = false) async throws {
         guard FileManager.default.fileExists(atPath: url.path) else { throw VocalIsolationError.modelNotFound(url.path) }
         guard let stft = RoFormerSTFT(hop: configuration.hop) else { throw VocalIsolationError.dspSetupFailed }
         self.url = url
@@ -156,6 +166,7 @@ public final class RoFormerSeparator: Sendable {
         self.stft = stft
         self.verifying = verifying
         self.skipping = skipping
+        self.augmenting = augmenting
         var options = SpecializationOptions(preferredComputeUnitKind: .gpu)
         options.expectFrequentReshapes = true
         let model: AIModel
@@ -233,8 +244,35 @@ public final class RoFormerSeparator: Sendable {
         return picked
     }
 
-    /// Upstream's `demix` in generic mode at 44.1 kHz: `[stem][channel][sample]`.
+    /// Upstream's `demix` in generic mode at 44.1 kHz: `[stem][channel][sample]`; with
+    /// ``augmenting``, MSST's `apply_tta` over it.
     public func separateAt44k(_ stereo: [[Float]], progress: ((Double) -> Void)? = nil) async throws -> [[[Float]]] {
+        guard augmenting else { return try await demix(stereo, progress: progress).stems }
+        // apply_tta: the mix, then mix[::-1] (channels swapped) and −mix; each pass a third of the progress.
+        func pass(_ k: Double) -> (Double) -> Void { { progress?((k + $0) / 3) } }
+        var result: [[[Float]]]
+        let ran: [Bool]
+        (result, ran) = try await demix(stereo, progress: pass(0))
+        // `orig += swapped[::-1]`, `orig -= inverted`, `/= 3`: upstream's float32 steps in its
+        // order, each pass folded in as it finishes so only two are ever held.
+        let swapped = try await demix([stereo[1], stereo[0]], only: ran, progress: pass(1)).stems
+        for s in result.indices { for ch in 0..<2 { add(swapped[s][1 - ch], to: &result[s][ch]) } }
+        let inverted = try await demix(stereo.map { $0.map { -$0 } }, only: ran, progress: pass(2)).stems
+        for s in result.indices { for ch in 0..<2 { add(inverted[s][ch], to: &result[s][ch], times: -1) } }
+        for s in result.indices { for ch in 0..<2 { for n in result[s][ch].indices { result[s][ch][n] /= 3 } } }
+        return result
+    }
+
+    /// y += sign·x; with sign ±1 that is exactly numpy's `+=` / `-=`.
+    private func add(_ x: [Float], to y: inout [Float], times sign: Float = 1) {
+        x.withUnsafeBufferPointer { xp in
+            y.withUnsafeMutableBufferPointer { yp in for n in yp.indices { yp[n] += sign * xp[n] } }
+        }
+    }
+
+    /// One `demix` pass: the stems, and which chunks ran (skipping's decision). `only` replays a
+    /// decision already made — a pass that runs just those chunks, with no first pass of its own.
+    private func demix(_ stereo: [[Float]], only: [Bool]? = nil, progress: ((Double) -> Void)?) async throws -> (stems: [[[Float]]], ran: [Bool]) {
         let c = configuration
         let originalLength = stereo[0].count
         let padded = originalLength > 2 * c.border && c.border > 0
@@ -257,9 +295,14 @@ public final class RoFormerSeparator: Sendable {
 
         // Which chunks run. Their outputs wait here until accumulated, in plan order.
         var outputs: [Int: [[[Float]]]] = [:]
-        var runs = [Bool](repeating: true, count: plan.count)
+        var runs = only ?? [Bool](repeating: true, count: plan.count)
+        precondition(runs.count == plan.count, "a replayed decision is for the same recording")
         var total = plan.count, done = 0
-        if let skipping, c.overlap > 1 {
+        if only != nil {
+            let neverRun = runs.filter { !$0 }.count
+            skipped.withLock { $0 += neverRun }
+            total = plan.count - neverRun
+        } else if let skipping, c.overlap > 1 {
             let first = Self.coarse(plan, overlap: c.overlap)
             for j in first {
                 try Task.checkCancellation()
@@ -315,9 +358,9 @@ public final class RoFormerSeparator: Sendable {
             }
         }
         if padded {
-            return result.map { $0.map { Array($0[c.border..<(c.border + originalLength)]) } }
+            return (result.map { $0.map { Array($0[c.border..<(c.border + originalLength)]) } }, runs)
         }
-        return result
+        return (result, runs)
     }
 
     /// From the first pass's outputs: which chunks lie within the margin of a block where

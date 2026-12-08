@@ -186,6 +186,22 @@ differs from the full run's by −101 dBFS at most (instrumental 85 dB SDR); a v
 (Angels, 3:56, 250 chunks) from 422 s to 386 s, 19 chunks skipped, its 172 voiced seconds
 identical and the rest within −105 dBFS.
 
+**Test-time augmentation** (1.7.0): `RoFormerSeparator(contentsOf:configuration:…, augmenting: true)`
+is MSST's `--use_tta` (`apply_tta` in `utils/model_utils.py`) for every RoFormer configuration:
+`demix` runs on the mix, on the mix with its channels swapped and on the mix with its polarity
+inverted; the second result is swapped back, the third subtracted, and the sum divided by three
+(upstream's float32 steps in its order). Three times the model time. Under `skipping`, the gate
+is decided once, on the plain mix's first pass, and the two augmented passes run exactly the
+chunks it kept — so the voiced regions are the ungated average bit for bit and the rest is
+silence, as without TTA. A `residual` (FV4's instrumental) is the input minus the averaged stems,
+which is what MSST's `--extract_instrumental` writes after TTA: the outputs still sum to the
+input. Off by default, and off is 1.6.0 bit for bit.
+Parity against MSST's `apply_tta` (CPU, float32), through Swift on the GPU, verified: FV4 at
+overlap 8 on two 15-second clips 127.6 and 100.6 dB SDR; SW on two 20-second clips 72–130 dB on
+every stem. TTA moves FV4's vocal 37–38 dB SDR from the plain pass (the same in Swift and
+upstream), SW's loud stems 27–42 dB. Time is 3.0× (unverified, alternating runs: SW 20 s
+11.5 → 34.9 s, FV4 15 s 26.1 → 79.4 s).
+
 **Speed** (measured 2026-12-08): the model, one chunk at a time on the GPU, is all of the time;
 a 48 kHz input costs 0.3 s of resampling per eight minutes and the same chunks per second as
 44.1 kHz. GPU time per chunk varies 2–3× with the laptop's thermal state, which is what made long

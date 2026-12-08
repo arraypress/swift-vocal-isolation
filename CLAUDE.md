@@ -142,6 +142,21 @@ The package floor is macOS 27 (Core AI); MDX via Core ML still works there.
   no-skip path is bit-identical to 1.5.0 (SW clip, `cmp`). Whole songs, unverified: Get Off
   (rebuilt as the sum of its SW stems — the original download is gone) 892 → 82 s, 343 of 393
   never run, vocal error −101 dBFS; Angels 422 → 386 s, 19 of 250, 172 voiced s identical.
+- **TTA (`augmenting:`, 1.7.0) is MSST's `apply_tta`, read from the source** (`utils/model_utils.py`,
+  called by `inference.py --use_tta` after `bigshifts_wrapper`): `[mix[::-1], -mix]` on a
+  (channels, time) array — so `[::-1]` swaps CHANNELS, not time — then `orig += out[::-1]`,
+  `orig -= out`, `/= 3`, all float32; `--extract_instrumental` runs after it (mix − averaged
+  vocal). Swift folds each pass in as it finishes, same ops in the same order. Gate: decided once
+  on the plain pass; the augmented passes replay its `runs` (`demix(only:)`), no first pass of
+  their own, so `skippedChunks` counts never-run chunks over all three passes. Refs:
+  `reference_roformer.py --tta` writes `stems_tta.f32`; test `augmentedClipsMatchUpstream`.
+  Parity (2026-12-09, verified): FV4 overlap 8, 15-s clips 127.6 / 100.6 dB SDR; SW 20-s clips
+  72–130 dB per stem. TTA vs plain: 37–38 dB SDR (FV4 vocal), 27–42 dB (SW loud stems), equal
+  in Swift and upstream. Time 3.0×.
+- **Time with a monotonic clock.** On 2026-12-09 the wall clock jumped ~15 minutes forward
+  mid-run several times: one 5-s SW chunk measured 903 s by `Date()` while the test runner's
+  own clock said 39 s for seven chunks, and the CLI's `took` (also `Date()`) read 960 s for an
+  11-s run. Before believing a slow timing, re-time it with `time.monotonic()` around the CLI.
 - **RoFormerTests is `.serialized`**: run in parallel, three tests each loaded
   a 0.9 GB asset onto the GPU at once and the process died with signal 11.
 - Test fixtures under `Fixtures/Demucs/` are reached with

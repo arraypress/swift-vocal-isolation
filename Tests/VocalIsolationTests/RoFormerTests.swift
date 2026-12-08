@@ -264,6 +264,59 @@ struct RoFormerTests {
         }
     }
 
+    /// Test-time augmentation against MSST's `apply_tta` (`--use_tta`), on every clip whose
+    /// references were written with `reference_roformer.py --tta` (`stems_tta.f32`). Also prints
+    /// how far TTA moves the result from the plain pass, here and upstream.
+    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4])
+    func augmentedClipsMatchUpstream(_ c: RoFormerSeparator.Configuration) async throws {
+        guard let refs = referenceFolder(c), let asset = installedAsset(c) else { return }
+        let separator = try await RoFormerSeparator(contentsOf: asset, configuration: c, augmenting: true)
+        let S = c.sources.count
+        for clip in clips(in: refs) where FileManager.default.fileExists(atPath: "\(refs)/\(clip)/stems_tta.f32") {
+            let (channels, _) = try VocalIsolator.readAudio(URL(fileURLWithPath: "\(refs)/\(clip)/audio_44k.wav"))
+            let start = Date()
+            let stems = try await separator.separateAt44k([channels[0], channels[1]])
+            let took = Date().timeIntervalSince(start)
+            let reference = try floats(at: "\(refs)/\(clip)/stems_tta.f32"), plain = try floats(at: "\(refs)/\(clip)/stems.f32")
+            let n = channels[0].count
+            #expect(reference.count == S * 2 * n)
+            for (s, name) in c.sources.enumerated() {
+                let range = (s * 2 * n)..<((s + 1) * 2 * n)
+                let ref = Array(reference[range]), got = stems[s][0] + stems[s][1]
+                print(String(format: "ROFORMER%d TTA %@ %@: SDR %.1f dB, PSNR %.1f dB to upstream; plain to TTA upstream %.1f dB, here %.1f dB",
+                             S, clip, name, sdr(ref, got), psnr(ref, got), sdr(ref, Array(plain[range])), sdr(got, Array(plain[range]))))
+                #expect(psnr(ref, got) > 60, "\(clip) \(name)")
+            }
+            print(String(format: "ROFORMER%d TTA %@: %.1f s, verification recomputed %d", S, clip, took, separator.recomputedChunks))
+        }
+    }
+
+    /// Augmenting under the gate (FV4): the gate is decided once, on the plain mix, and the
+    /// augmented passes replay it — the voiced seconds are the ungated average, the rest is
+    /// exactly silence and the mix, and the stems still sum to the input.
+    @Test func augmentingUnderTheGateKeepsTheVoice() async throws {
+        let c = RoFormerSeparator.Configuration.melVocalsFV4.overlapping(4)
+        guard let asset = installedAsset(c), let refs = referenceFolder(.melVocalsFV4), let clip = clips(in: refs).first else { return }
+        let (channels, rate) = try VocalIsolator.readAudio(URL(fileURLWithPath: "\(refs)/\(clip)/audio_44k.wav"))
+        let voiced = Int(rate * 6), n = Int(rate * 14)
+        let mix = (0..<2).map { Array(channels[$0].prefix(voiced)) + [Float](repeating: 0, count: n - voiced) }
+        let full = try await RoFormerSeparator(contentsOf: asset, configuration: c, verifying: false, augmenting: true)
+        let reference = try await full.separate(mix, sampleRate: rate)
+        let gated = try await RoFormerSeparator(contentsOf: asset, configuration: c, verifying: false, skipping: .standard, augmenting: true)
+        let stems = try await gated.separate(mix, sampleRate: rate)
+        print("ROFORMER TTA skipping: \(gated.skippedChunks) chunk(s) never run, over three passes")
+        #expect(gated.skippedChunks > 0)
+        let vocals = try #require(stems["vocals"]), instrumental = try #require(stems["instrumental"])
+        let want = try #require(reference["vocals"])
+        let quietFrom = voiced + Int(rate * (RoFormerSeparator.Skipping.standard.margin + 0.1))
+        for ch in 0..<2 {
+            #expect(sdr(Array(want[ch].prefix(voiced)), Array(vocals[ch].prefix(voiced))) > 100)
+            #expect(vocals[ch][quietFrom...].allSatisfy { $0 == 0 })
+            #expect((0..<n).map { abs(vocals[ch][$0] + instrumental[ch][$0] - mix[ch][$0]) }.max()! < 1e-6)
+            #expect((quietFrom..<n).allSatisfy { instrumental[ch][$0] == mix[ch][$0] })
+        }
+    }
+
     /// FV4's instrumental is what MSST's `--extract_instrumental` writes: the mix minus the
     /// vocal, at the input's rate — so the two stems sum back to the input exactly.
     @Test func residualStemCompletesTheMix() async throws {
