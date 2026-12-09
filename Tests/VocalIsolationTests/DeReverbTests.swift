@@ -3,8 +3,10 @@
 //  VocalIsolationTests
 //
 //  End-to-end: the Swift de-reverb (STFT → Core ML net → ISTFT) must reproduce
-//  the Python reference dry stem. Gated on a local `dereverb_net.mlpackage`
-//  beside this file (the 214 MB model isn't committed) — skips when absent.
+//  the Python reference dry stem. Gated on the package `Tools/export_mdx23c_dereverb.py
+//  --install` builds (Application Support/stems), or `$STEMS_MDX23C_DEREVERB`, or the
+//  2026-07 `dereverb_net.mlpackage` beside this file — the 224 MB model is never
+//  committed (its weights carry no licence); skips when none is there.
 //
 
 import Foundation
@@ -20,7 +22,11 @@ struct DeReverbTests {
     }
 
     private var localModelURL: URL {
-        URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("dereverb_net.mlpackage")
+        let installed = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("stems").appendingPathComponent(DeReverb.assetName)
+        let candidates = [ProcessInfo.processInfo.environment["STEMS_MDX23C_DEREVERB"].map { URL(fileURLWithPath: $0) }, installed,
+                          URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("dereverb_net.mlpackage")]
+        return candidates.compactMap { $0 }.first { FileManager.default.fileExists(atPath: $0.path) } ?? installed
     }
 
     @Test("process() reproduces the Python reference dry vocal on a real chunk")
@@ -49,6 +55,7 @@ struct DeReverbTests {
             }
         }
         let snr = 10 * log10(sig / max(err, 1e-12))
+        print("DEREVERB \(localModelURL.lastPathComponent): dry vs Python reference SNR \(snr) dB")
         #expect(snr > 30, "de-reverb dry vs Python reference SNR = \(snr) dB")
 
         // Dry + reverb should reconstruct the input vocal.

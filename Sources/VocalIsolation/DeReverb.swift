@@ -22,7 +22,16 @@ import Foundation
 /// let out = try dereverb.process(vocalChannels, sampleRate: 44_100)
 /// // out.dry — the clean vocal;  out.reverb — the tail it removed
 /// ```
+///
+/// The weights are aufr33 & jarredou's MDX23C De-Reverb (`dereverb_mdx23c_sdr_6.9096`, also
+/// distributed as `MDX23C-De-Reverb-aufr33-jarredou.ckpt`), which declares **no licence**: the
+/// package is built on each Mac by `Tools/export_mdx23c_dereverb.py` and never published.
 public struct DeReverb {
+
+    /// The Core ML package's file name, as `Tools/export_mdx23c_dereverb.py` builds it.
+    public static let assetName = "stems-mdx23c-dereverb-float16.mlpackage"
+    /// The stems ``DryReverb`` holds, in order; they sum to the input.
+    public static let sources = ["dry", "reverb"]
 
     static let modelRate = 44_100.0
     static let chunk = 261_120        // 255 · 1024 → exactly 256 STFT frames

@@ -6,8 +6,9 @@
 //
 //  The BS-RoFormer port against upstream: the spectrogram layout and the
 //  masked inverse on fixtures in the repo, then — with STEMS_ROFORMER_REFS
-//  (four stems), STEMS_ROFORMER_SW_REFS (six) or STEMS_MEL_ROFORMER_FV4_REFS
-//  (Mel-Band FV4 vocals) pointing at a folder written by
+//  (four stems), STEMS_ROFORMER_SW_REFS (six), STEMS_MEL_ROFORMER_FV4_REFS
+//  (Mel-Band FV4 vocals) or STEMS_MEL_ROFORMER_DEREVERB_ECHO_REFS (Mel-Band
+//  de-reverb/de-echo) pointing at a folder written by
 //  Tools/reference_roformer.py and the asset installed — every chunk through
 //  the model and whole clips end to end.
 //
@@ -45,9 +46,15 @@ private func psnr(_ reference: [Float], _ got: [Float]) -> Double {
 
 /// The reference harness's folder for a configuration (`Tools/reference_roformer.py`):
 /// `$STEMS_ROFORMER_REFS` for the four-stem model, `$STEMS_ROFORMER_SW_REFS` for SW,
-/// `$STEMS_MEL_ROFORMER_FV4_REFS` for FV4 (written at `--num-overlap 8`, the default).
+/// `$STEMS_MEL_ROFORMER_FV4_REFS` for FV4 (written at `--num-overlap 8`, the default),
+/// `$STEMS_MEL_ROFORMER_DEREVERB_ECHO_REFS` for de-reverb/de-echo (the YAML's overlap, 4).
 private func referenceFolder(_ c: RoFormerSeparator.Configuration) -> String? {
-    let key = c == .sixStem ? "STEMS_ROFORMER_SW_REFS" : c == .melVocalsFV4 ? "STEMS_MEL_ROFORMER_FV4_REFS" : "STEMS_ROFORMER_REFS"
+    let key = switch c {
+    case .sixStem: "STEMS_ROFORMER_SW_REFS"
+    case .melVocalsFV4: "STEMS_MEL_ROFORMER_FV4_REFS"
+    case .melDereverbEcho: "STEMS_MEL_ROFORMER_DEREVERB_ECHO_REFS"
+    default: "STEMS_ROFORMER_REFS"
+    }
     return ProcessInfo.processInfo.environment[key]
 }
 
@@ -97,7 +104,7 @@ struct RoFormerTests {
         #expect(db > 90)
     }
 
-    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4])
+    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4, .melDereverbEcho])
     func fadeWindowIsUpstreams(_ c: RoFormerSeparator.Configuration) {
         let w = RoFormerSeparator.fadeWindow(chunk: c.chunk, fade: c.fade)
         #expect(w.count == c.chunk)
@@ -118,6 +125,10 @@ struct RoFormerTests {
         #expect(fv4.step == 44_100 && fv4.border == 308_700 && fv4.fade == 35_280 && fv4.frames == 801 && fv4.batchSize == 1)
         #expect(fv4.sources == ["vocals"] && fv4.outputs == ["vocals", "instrumental"])
         #expect(four.outputs == four.sources && six.residual == nil)
+        // config_dereverb_echo_mbr_v2.yaml: chunk 352,800, hop 441, num_overlap 4, batch 1; target dry.
+        let echo = RoFormerSeparator.Configuration.melDereverbEcho
+        #expect(echo.step == 88_200 && echo.border == 264_600 && echo.fade == 35_280 && echo.frames == 801 && echo.batchSize == 1)
+        #expect(echo.sources == ["dry"] && echo.outputs == ["dry", "reverb"] && echo.assetName != fv4.assetName)
     }
 
     /// `overlapping` changes only the step, and is how a caller reaches upstream's YAML value.
@@ -158,7 +169,7 @@ struct RoFormerTests {
     }
 
     /// The chunk plan is the 1.5.0 loop's walk: same starts, lengths, and per-batch fade rule.
-    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4, .melVocalsFV4.overlapping(2)])
+    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4, .melVocalsFV4.overlapping(2), .melDereverbEcho])
     func planIsDemixsWalk(_ c: RoFormerSeparator.Configuration) {
         for length in [c.chunk / 3, c.chunk, 2 * c.chunk + 7, 9 * c.step + 1, 40 * c.step] {
             var expected: [RoFormerSeparator.Planned] = [], batch: [(Int, Int)] = [], i = 0
@@ -215,7 +226,7 @@ struct RoFormerTests {
 
     // MARK: - Model (skipped unless the asset is installed and references exist)
 
-    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4])
+    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4, .melDereverbEcho])
     func chunksMatchUpstream(_ c: RoFormerSeparator.Configuration) async throws {
         guard let refs = referenceFolder(c), let asset = installedAsset(c) else { return }
         let separator = try await RoFormerSeparator(contentsOf: asset, configuration: c)
@@ -242,7 +253,7 @@ struct RoFormerTests {
         }
     }
 
-    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4])
+    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4, .melDereverbEcho])
     func clipsMatchUpstream(_ c: RoFormerSeparator.Configuration) async throws {
         guard let refs = referenceFolder(c), let asset = installedAsset(c) else { return }
         let separator = try await RoFormerSeparator(contentsOf: asset, configuration: c)
@@ -267,7 +278,7 @@ struct RoFormerTests {
     /// Test-time augmentation against MSST's `apply_tta` (`--use_tta`), on every clip whose
     /// references were written with `reference_roformer.py --tta` (`stems_tta.f32`). Also prints
     /// how far TTA moves the result from the plain pass, here and upstream.
-    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4])
+    @Test(arguments: [RoFormerSeparator.Configuration.fourStem, .sixStem, .melVocalsFV4, .melDereverbEcho])
     func augmentedClipsMatchUpstream(_ c: RoFormerSeparator.Configuration) async throws {
         guard let refs = referenceFolder(c), let asset = installedAsset(c) else { return }
         let separator = try await RoFormerSeparator(contentsOf: asset, configuration: c, augmenting: true)
@@ -317,20 +328,22 @@ struct RoFormerTests {
         }
     }
 
-    /// FV4's instrumental is what MSST's `--extract_instrumental` writes: the mix minus the
-    /// vocal, at the input's rate — so the two stems sum back to the input exactly.
-    @Test func residualStemCompletesTheMix() async throws {
-        let c = RoFormerSeparator.Configuration.melVocalsFV4
+    /// FV4's instrumental (and the de-reverb model's reverb) is what MSST's
+    /// `--extract_instrumental` writes: the input minus the predicted stem, at the input's
+    /// rate — so the two stems sum back to the input exactly.
+    @Test(arguments: [RoFormerSeparator.Configuration.melVocalsFV4, .melDereverbEcho])
+    func residualStemCompletesTheMix(_ c: RoFormerSeparator.Configuration) async throws {
         guard let asset = installedAsset(c), let refs = referenceFolder(c), let clip = clips(in: refs).first else { return }
         let separator = try await RoFormerSeparator(contentsOf: asset, configuration: c)
         let (channels, rate) = try VocalIsolator.readAudio(URL(fileURLWithPath: "\(refs)/\(clip)/audio_44k.wav"))
         let n = Int(rate * 6)                                       // six seconds: one batch of chunks is enough
         let mix = [Array(channels[0].prefix(n)), Array(channels[1].prefix(n))]
         let stems = try await separator.separate(mix, sampleRate: rate)
-        #expect(stems.sources == ["vocals", "instrumental"])
-        let vocals = try #require(stems["vocals"]), instrumental = try #require(stems["instrumental"])
+        #expect(stems.sources == c.outputs)
+        let residualName = try #require(c.residual)
+        let predicted = try #require(stems[c.sources[0]]), residual = try #require(stems[residualName])
         for ch in 0..<2 {
-            let worst = (0..<n).map { abs(vocals[ch][$0] + instrumental[ch][$0] - mix[ch][$0]) }.max() ?? 0
+            let worst = (0..<n).map { abs(predicted[ch][$0] + residual[ch][$0] - mix[ch][$0]) }.max() ?? 0
             #expect(worst < 1e-6)
         }
     }

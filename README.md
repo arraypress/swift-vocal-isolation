@@ -210,6 +210,45 @@ batch 2, wrong at batch 4: the attention outgrows 4 GiB), and FV4 in float16
 (`--precision float16` in the exporters) is 1.4–1.7× faster but only 52–63 dB SDR from float32,
 so float32 stays the default.
 
+## De-reverb, local only: MDX23C De-Reverb and Mel-Band RoFormer De-Reverb/De-Echo
+
+Two models take the room off an **isolated vocal**, each returning its dry part and what was taken
+away; the two sum back to the input.
+
+- **`DeReverb(modelURL:)`** runs aufr33 & jarredou's MDX23C De-Reverb (`dereverb_mdx23c_sdr_6.9096`,
+  distributed by UVR and python-audio-separator as `MDX23C-De-Reverb-aufr33-jarredou.ckpt`; 112M
+  parameters) through the same STFT, Core ML wrapper and 50 % Hann overlap-add as `VocalIsolator`
+  — its audio settings are the InstVoc model's. `process(_:sampleRate:)` returns `dry` and
+  `reverb` (= input − dry). Reverb only; delays mostly stay. **No licence is declared** and the
+  original release is gone, so the package is never published: `uv run Tools/export_mdx23c_dereverb.py
+  --install` fetches the checkpoint from python-audio-separator's mirror, pinned by the sha256 that
+  project records, converts it with coremltools in float16 (224 MB,
+  `stems-mdx23c-dereverb-float16.mlpackage`), installs it for this user and deletes the
+  checkpoint. The 2026-07 `dereverb_net.mlpackage` this type was written against is the same
+  network: on one input it is 42.1 dB SNR from torch float32 and 60.4 dB from the new export
+  (the export itself 41.8 dB — float16).
+- **`RoFormerSeparator(contentsOf:configuration: .melDereverbEcho)`** runs Sucial's Mel-Band
+  RoFormer De-Reverb/De-Echo ([Sucial/Dereverb-Echo_Mel_Band_Roformer](https://huggingface.co/Sucial/Dereverb-Echo_Mel_Band_Roformer)),
+  the checkpoint its card recommends: `dereverb_echo_mbr_fused_0.5_v2_0.25_big_0.25_super`, a
+  weight average of v2 (dry SDR 13.48) and the two big-reverb fine-tunes, so it removes small
+  rooms, very large halls **and delays** in one pass (and most backing harmonies). Config
+  `config_dereverb_echo_mbr_v2.yaml`: dim 256, depth 8, 60 mel bands, 113.9M parameters, chunk
+  352,800, hop 441, num_overlap **4** (the YAML's), batch 1, one stem (`target_instrument: dry`);
+  the separation adds `reverb` = input − dry (the YAML's `other`), so `stems.sources` is
+  `["dry", "reverb"]`. `.overlapping(n)`, `verifying:` and `augmenting:` (TTA) apply as for every
+  RoFormer. **The weights are CC BY-NC-SA 4.0** — non-commercial, credit Sucial, derivatives under
+  the same licence — so the asset is never published: `uv run Tools/export_melroformer_dereverb_echo.py
+  --install` fetches it pinned by revision and sha256 into `~/.cache/stems-dereverb-echo`,
+  exports `stems-mel_roformer_dereverb_echo-float32.aimodel` (456 MB), installs it and deletes the
+  checkpoint. Personal, non-commercial use only.
+
+Parity (2026-12-09), against MSST's `demix` at num_overlap 4 (CPU, float32), through Swift on
+the GPU, on two clips of a real isolated vocal (15 s and 20 s): the asset's mask 127.5 dB against
+torch; each of 30 chunks 121–147 dB PSNR; the clips 111.5 and 115.3 dB SDR. With TTA against
+`apply_tta`: 113.4 and 116.5 dB (TTA itself moves the dry vocal 24 dB SDR from the plain pass,
+the same in Swift and upstream). `DeReverb` with the new package reproduces the July Python
+reference dry stem at 74.4 dB SNR, and dry + reverb is the input to float rounding.
+
 ## Requirements
 
 macOS 27 (Core AI for Demucs; the MDX path alone needed only 26), Swift 6.2. Core ML, Core AI and Accelerate (system frameworks); no

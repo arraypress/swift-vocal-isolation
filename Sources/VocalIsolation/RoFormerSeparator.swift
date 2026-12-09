@@ -8,7 +8,8 @@
 //  ZFTurbo's MIT weights for drums, bass, other and vocals, or the SW
 //  checkpoint's six stems (adds guitar and piano; licence unknown, so its
 //  asset is built locally and never published). Mel-Band RoFormer runs here
-//  too (Gabox's FV4 vocal model, likewise local only): its asset takes the
+//  too (Gabox's FV4 vocal model and Sucial's de-reverb/de-echo model, likewise
+//  local only): its asset takes the
 //  same spectrogram and returns the mask in the same layout — the mel-band
 //  gather and the averaging of overlapping band masks are inside the graph —
 //  so only the configuration differs. The
@@ -25,8 +26,9 @@ import Foundation
 import os
 
 /// Stems from a stereo mix, with BS-RoFormer: four (the MUSDB model) or six
-/// (SW, with guitar and piano); or vocals and instrumental with Mel-Band
-/// RoFormer FV4 — see ``Configuration``.
+/// (SW, with guitar and piano); vocals and instrumental with Mel-Band
+/// RoFormer FV4; or a vocal's dry part and its reverb with Mel-Band RoFormer
+/// De-Reverb/De-Echo — see ``Configuration``.
 public final class RoFormerSeparator: Sendable {
 
     /// One RoFormer checkpoint: its asset, stems and the YAML's inference values.
@@ -91,6 +93,17 @@ public final class RoFormerSeparator: Sendable {
         public static let melVocalsFV4 = Configuration(
             assetName: "stems-mel_roformer_fv4-float32.aimodel", sources: ["vocals"],
             chunk: 352_800, hop: 441, overlap: 8, batchSize: 1, residual: "instrumental")
+
+        /// Sucial's Mel-Band RoFormer De-Reverb/De-Echo, the fused checkpoint his model card
+        /// recommends (`dereverb_echo_mbr_fused_0.5_v2_0.25_big_0.25_super.ckpt` with
+        /// `config_dereverb_echo_mbr_v2.yaml`; CC BY-NC-SA 4.0 — non-commercial, never
+        /// published): a vocal in, its dry part out, plus the reverb and echo as input − dry
+        /// (the YAML's second instrument, `other`, here named `reverb`). For isolated vocals
+        /// only. 8-second chunks, hop 441, num_overlap 4 (the YAML's), batches of one. Built by
+        /// `Tools/export_melroformer_dereverb_echo.py`.
+        public static let melDereverbEcho = Configuration(
+            assetName: "stems-mel_roformer_dereverb_echo-float32.aimodel", sources: ["dry"],
+            chunk: 352_800, hop: 441, overlap: 4, batchSize: 1, residual: "reverb")
     }
 
     /// The four-stem model's asset, the default configuration.

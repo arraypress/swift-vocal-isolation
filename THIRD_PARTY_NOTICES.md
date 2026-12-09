@@ -26,7 +26,14 @@ others; their terms are below. No model weights are bundled with this package.
 | `stems-mdx23c-instvoc-float16.aimodel` | UVR's MDX23C-8KFFT-InstVoc_HQ | MIT | published (arraypress/stems-mdx) |
 | `stems-bs_roformer_sw-float32.aimodel` | `BS-Rofo-SW-Fixed` by jarredou (FractalSurfer mirror) | **none declared** | built locally only: `Tools/export_roformer_sw.py` |
 | `stems-mel_roformer_fv4-float32.aimodel` | `voc_fv4` by Gabox ([GaboxR67/MelBandRoformers](https://huggingface.co/GaboxR67/MelBandRoformers)) | **none declared** | built locally only: `Tools/export_melroformer_fv4.py` |
+| `stems-mdx23c-dereverb-float16.mlpackage` | MDX23C De-Reverb (`dereverb_mdx23c_sdr_6.9096`, a.k.a. `MDX23C-De-Reverb-aufr33-jarredou.ckpt`) by aufr33 & jarredou, fetched from [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator)'s mirror | **none declared** | built locally only: `Tools/export_mdx23c_dereverb.py` |
+| `stems-mel_roformer_dereverb_echo-float32.aimodel` | `dereverb_echo_mbr_fused_0.5_v2_0.25_big_0.25_super` by Sucial / SUC-DriverOld ([Sucial/Dereverb-Echo_Mel_Band_Roformer](https://huggingface.co/Sucial/Dereverb-Echo_Mel_Band_Roformer)) | **CC BY-NC-SA 4.0** | built locally only: `Tools/export_melroformer_dereverb_echo.py` |
 
-The two community checkpoints carry no licence, so their assets are for **personal use only**:
-they are never uploaded, never published in a release and never downloaded by the `stems` CLI.
-Each user rebuilds them from the original checkpoint, pinned by sha256, on their own Mac.
+The three community checkpoints that carry no licence (SW, FV4, MDX23C De-Reverb) are for
+**personal use only**. Sucial's de-reverb/de-echo weights are **CC BY-NC-SA 4.0**
+(<https://creativecommons.org/licenses/by-nc-sa/4.0/>): non-commercial use only, with credit to
+Sucial, and anything made from them — the converted asset included — under the same licence. So
+none of these four assets is ever uploaded, published in a release or downloaded by the `stems`
+CLI: each user rebuilds them from the original checkpoint, pinned by sha256, on their own Mac.
+The MDX23C De-Reverb's original GitHub release is gone; python-audio-separator's MIT licence
+covers its code, not the weights it mirrors.

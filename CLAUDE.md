@@ -110,6 +110,25 @@ The package floor is macOS 27 (Core AI); MDX via Core ML still works there.
   Parity (20 s clip, overlap 8): chunks 124–143 dB, clip 142 dB PSNR / 122 dB
   SDR. Refs: `reference_roformer.py --model-type mel_band_roformer
   --num-overlap 8`, env `STEMS_MEL_ROFORMER_FV4_REFS`.
+- **De-reverb (1.8.0, 2026-12-09).** Two models, both local only. (1) `DeReverb` (2026-07,
+  Core ML, 50 % Hann overlap-add, not MSST's demix) — its weights were never written down; found
+  2026-12-09: aufr33 & jarredou's MDX23C De-Reverb (`dereverb_mdx23c_sdr_6.9096` =
+  `MDX23C-De-Reverb-aufr33-jarredou.ckpt`, same sha256 eae2471b…), config
+  `config_dereverb_mdx23c.yaml` (instruments `dry`, `No dry`; InstVoc's audio settings). The old
+  `Tests/…/dereverb_net.mlpackage` is 60.4 dB SNR from a fresh export of that checkpoint (42 dB
+  each from torch fp32 — float16). NO LICENCE, original release gone; fetched from
+  python-audio-separator's `model-configs` release (its MIT is its code's). `Tools/export_mdx23c_dereverb.py`
+  converts with coremltools 9.0 (needs numpy<2.4: 2.5 raises "only 0-dimensional arrays" in
+  `_cast`). (2) `Configuration.melDereverbEcho`: Sucial's fused checkpoint
+  (`dereverb_echo_mbr_fused_0.5_v2_0.25_big_0.25_super.ckpt`, the card's recommendation) with
+  `config_dereverb_echo_mbr_v2.yaml` — dim 256, depth 8, 60 bands, 113.9 M params, n_fft 2048,
+  hop 441, chunk 352,800, num_overlap 4, one stem `dry`; residual named `reverb` (the YAML's
+  `other`). CC BY-NC-SA 4.0: NEVER upload the asset (derivatives share the licence).
+  `Tools/export_melroformer_dereverb_echo.py` (pinned revision 9c83bf27, sha256) → 456 MB asset,
+  mask 127.5 dB vs torch. Refs: `reference_roformer.py --model-type mel_band_roformer
+  --num-overlap 4 [--tta]`, env `STEMS_MEL_ROFORMER_DEREVERB_ECHO_REFS`.
+  Parity (verified, 15-s and 20-s clips of the Vulnerable FV4 vocal): chunks 121–147 dB, clips
+  111.5 / 115.3 dB SDR, TTA 113.4 / 116.5 dB. `DeReverbTests` on the new package: 74.4 dB.
 - **RoFormer speed (measured 2026-12-08, 1.6.0).** *48 kHz is not slower*: resampling an 8-minute
   track is 0.3 s per pass, the model runs at 44.1 kHz so the chunk count per second is the same,
   and the CPU side of an SW chunk is ~0.1 s (STFT 8 ms, six iSTFTs 45 ms) — the rest is GPU. A
