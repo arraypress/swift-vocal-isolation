@@ -129,6 +129,17 @@ The package floor is macOS 27 (Core AI); MDX via Core ML still works there.
   --num-overlap 4 [--tta]`, env `STEMS_MEL_ROFORMER_DEREVERB_ECHO_REFS`.
   Parity (verified, 15-s and 20-s clips of the Vulnerable FV4 vocal): chunks 121–147 dB, clips
   111.5 / 115.3 dB SDR, TTA 113.4 / 116.5 dB. `DeReverbTests` on the new package: 74.4 dB.
+- **anvuew's BS-RoFormer De-Reverb (1.9.0, 2026-12-09)** is `Configuration.bsDereverbAnvuew`:
+  `dereverb_bs_roformer_anvuew_sdr_22.5050.ckpt` ("DeReverb stereo", MVSEP de-reverb #1) with
+  its `config.yaml` — plain BS-RoFormer, dim 256, depth 12, 51 M params, chunk 448,000, model
+  hop 512 (frames 876), num_overlap 2, batch **2**, one stem `noreverb` (here `dry`), residual
+  `reverb`. GPL-3.0 (all of anvuew's de-reverb repos are): never upload the asset.
+  `Tools/export_bsroformer_dereverb_anvuew.py` (revision bd5c6b55, sha256) → 205 MB asset, mask
+  112.1 dB vs torch. Refs: `reference_roformer.py --num-overlap` unset (the YAML's 2) `[--tta]`,
+  env `STEMS_BS_ROFORMER_DEREVERB_ANVUEW_REFS`. Parity (15-s and 20-s Vulnerable FV4 vocal
+  clips): chunks 118–158 dB, clips 103.4 / 122.8 dB SDR, TTA 104.7 / 126.2 dB.
+  `reference_roformer.py` named chunks `i·batch + j`, so a short last batch overwrote a file
+  (5 chunks → 4 files at batch 2); now a running count.
 - **RoFormer speed (measured 2026-12-08, 1.6.0).** *48 kHz is not slower*: resampling an 8-minute
   track is 0.3 s per pass, the model runs at 44.1 kHz so the chunk count per second is the same,
   and the CPU side of an SW chunk is ~0.1 s (STFT 8 ms, six iSTFTs 45 ms) — the rest is GPU. A

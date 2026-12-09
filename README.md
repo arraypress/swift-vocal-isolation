@@ -210,9 +210,9 @@ batch 2, wrong at batch 4: the attention outgrows 4 GiB), and FV4 in float16
 (`--precision float16` in the exporters) is 1.4–1.7× faster but only 52–63 dB SDR from float32,
 so float32 stays the default.
 
-## De-reverb, local only: MDX23C De-Reverb and Mel-Band RoFormer De-Reverb/De-Echo
+## De-reverb, local only: MDX23C De-Reverb, anvuew's BS-RoFormer De-Reverb, Mel-Band RoFormer De-Reverb/De-Echo
 
-Two models take the room off an **isolated vocal**, each returning its dry part and what was taken
+Three models take the room off an **isolated vocal**, each returning its dry part and what was taken
 away; the two sum back to the input.
 
 - **`DeReverb(modelURL:)`** runs aufr33 & jarredou's MDX23C De-Reverb (`dereverb_mdx23c_sdr_6.9096`,
@@ -240,7 +240,24 @@ away; the two sum back to the input.
   the same licence — so the asset is never published: `uv run Tools/export_melroformer_dereverb_echo.py
   --install` fetches it pinned by revision and sha256 into `~/.cache/stems-dereverb-echo`,
   exports `stems-mel_roformer_dereverb_echo-float32.aimodel` (456 MB), installs it and deletes the
-  checkpoint. Personal, non-commercial use only.
+  checkpoint. Personal, non-commercial use only. Listened to on a produced trance vocal it is
+  **aggressive**: it cuts harmonies and can damage an already-processed vocal — best for a dry
+  recording with obvious echo.
+- **`RoFormerSeparator(contentsOf:configuration: .bsDereverbAnvuew)`** runs anvuew's BS-RoFormer
+  De-Reverb, the stereo one ([anvuew/dereverb_bs_roformer](https://huggingface.co/anvuew/dereverb_bs_roformer),
+  `dereverb_bs_roformer_anvuew_sdr_22.5050.ckpt`, 2026-02), first on
+  [MVSEP's de-reverb leaderboard](https://mvsep.com/algorithms/46) as "DeReverb stereo" (SDR 22.50
+  on its author's set; 8.80 on MVSEP's 27-track vocal-reverb set, behind only MVSEP's own model).
+  Its `config.yaml`: plain BS-RoFormer, dim 256, depth 12, 62 bands, 51.0M parameters, chunk
+  448,000, model hop **512**, num_overlap 2, batch **2**, one stem (`target_instrument:
+  noreverb`, here `dry`); the separation adds `reverb` = input − dry. Its author notes it also
+  takes out harmonies and effects off the centre. **The weights are GPL-3.0** (every anvuew
+  de-reverb repo is: `dereverb_bs_roformer`, `dereverb_mel_band_roformer`, `dereverb_room`), so
+  the asset is treated like the others and never published: `uv run
+  Tools/export_bsroformer_dereverb_anvuew.py --install` fetches it pinned by revision (bd5c6b55)
+  and sha256 into `~/.cache/stems-anvuew-dereverb`, exports
+  `stems-bs_roformer_dereverb_anvuew-float32.aimodel` (205 MB), installs it and deletes the
+  checkpoint.
 
 Parity (2026-12-09), against MSST's `demix` at num_overlap 4 (CPU, float32), through Swift on
 the GPU, on two clips of a real isolated vocal (15 s and 20 s): the asset's mask 127.5 dB against
@@ -248,6 +265,10 @@ torch; each of 30 chunks 121–147 dB PSNR; the clips 111.5 and 115.3 dB SDR. Wi
 `apply_tta`: 113.4 and 116.5 dB (TTA itself moves the dry vocal 24 dB SDR from the plain pass,
 the same in Swift and upstream). `DeReverb` with the new package reproduces the July Python
 reference dry stem at 74.4 dB SNR, and dry + reverb is the input to float rounding.
+
+anvuew's, the same way at num_overlap 2 (2026-12-09; 15-s and 20-s clips of the same vocal): the
+asset's mask 112.1 dB against torch; chunks 118–158 dB PSNR; the clips 103.4 and 122.8 dB SDR;
+TTA 104.7 and 126.2 dB (TTA moves the dry vocal 27–32 dB from the plain pass, the same in both).
 
 ## Requirements
 

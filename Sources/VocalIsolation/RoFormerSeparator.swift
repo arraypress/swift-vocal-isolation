@@ -104,6 +104,17 @@ public final class RoFormerSeparator: Sendable {
         public static let melDereverbEcho = Configuration(
             assetName: "stems-mel_roformer_dereverb_echo-float32.aimodel", sources: ["dry"],
             chunk: 352_800, hop: 441, overlap: 4, batchSize: 1, residual: "reverb")
+
+        /// anvuew's BS-RoFormer De-Reverb, the stereo one (`dereverb_bs_roformer_anvuew_sdr_22.5050.ckpt`
+        /// with its `config.yaml`; GPL-3.0 — never published here, built locally): a vocal in, its
+        /// dry part out (the YAML's `noreverb`, here `dry`), plus the reverb as input − dry. For
+        /// isolated vocals only; it also takes out harmonies and effects off the centre. dim 256,
+        /// depth 12, 62 bands; 448,000-sample chunks (10.2 s), model hop **512** (the YAML's
+        /// `audio.hop_length: 441` is unused), num_overlap 2, batches of **two** (the YAML's).
+        /// Built by `Tools/export_bsroformer_dereverb_anvuew.py`.
+        public static let bsDereverbAnvuew = Configuration(
+            assetName: "stems-bs_roformer_dereverb_anvuew-float32.aimodel", sources: ["dry"],
+            chunk: 448_000, hop: 512, overlap: 2, batchSize: 2, residual: "reverb")
     }
 
     /// The four-stem model's asset, the default configuration.

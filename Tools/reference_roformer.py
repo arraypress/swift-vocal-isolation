@@ -62,9 +62,10 @@ for spec in args.clips:
     res = demix(config, model, y, torch.device("cpu"), args.model_type)
     stems = np.stack([res[k] for k in prefer_target_instrument(config)]).astype(np.float32)
     stems.tofile(out / "stems.f32")
-    for i, (x, o) in enumerate(calls):
+    k = 0                                                         # running: the last batch may be short
+    for x, o in calls:
         for j in range(x.shape[0]):                               # a batch holds batch_size chunks
-            n = f"{i * x.shape[0] + j:02d}"
+            n = f"{k:02d}"; k += 1
             x[j].numpy().astype(np.float32).tofile(out / "chunks" / f"{n}_in.f32")
             o[j].numpy().astype(np.float32).tofile(out / "chunks" / f"{n}_out.f32")
     print(f"{name}: {y.shape[1]} samples, {sum(x.shape[0] for x, _ in calls)} chunks, stems {list(prefer_target_instrument(config))}, num_overlap {config.inference.num_overlap} → {out}", flush=True)
