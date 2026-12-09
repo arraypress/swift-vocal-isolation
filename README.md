@@ -270,6 +270,65 @@ anvuew's, the same way at num_overlap 2 (2026-12-09; 15-s and 20-s clips of the 
 asset's mask 112.1 dB against torch; chunks 118–158 dB PSNR; the clips 103.4 and 122.8 dB SDR;
 TTA 104.7 and 126.2 dB (TTA moves the dry vocal 27–32 dB from the plain pass, the same in both).
 
+## Lossy-rip restoration (Apollo) — checked 2026-12-09, not adopted
+
+The question was whether restoring a 128–160 kbps rip (YouTube Opus/AAC) before separating it gives
+better stems. The candidate was Apollo (Li & Luo, ICASSP 2025): a band-split GAN trained on music
+through MP3 at 24–128 kbps, the only open restorer of codec damage across the whole band. Its
+official weights (JusperLee/Apollo, CC BY-SA 4.0, 16.6 M params) and the community "Apollo universal"
+checkpoint (feature_dim 384, 36.7 M params, no licence stated) were measured; the community vocal
+checkpoint scored 7.9 dB SI-SDR on a full mix and was dropped. Not run: AudioSR (Apache-2.0 weights,
+but a 6.2 GB 50-step diffusion model trained only on low-passed audio, which fills the missing band
+and nothing else), A2SB (NVIDIA non-commercial), FlashSR (reportedly CC BY-NC).
+
+`Tools/export_apollo.py` converts either checkpoint to one Core AI graph, audio [2, 441000] →
+restored [2, 441000] at 44.1 kHz: the STFT (n_fft 882, which vDSP's FFT can't take) is a strided
+convolution and the inverse a transposed one, with upstream's band split, six BSNet blocks and band
+outputs verbatim in between. The conv STFT matches `model(chunk)` at 91.1 dB SNR (official; 71.0 dB
+universal — float32 rounding, both on the GPU), the asset matches the torch core at 126.0 dB (both),
+and whole 30-s clips of the official model through MSST-style chunking (10 s, overlap 2) match the
+torch outputs at 60.9–119.3 dB. Official 75 MB float32, 2.9–4.1 s per 10-s chunk warm in Core AI's
+Python runtime — about 1.1× realtime end to end with the overlap, on a busy M3 Max; universal
+155 MB, 5.0 s per chunk.
+
+Eight MUSDB18-HQ test excerpts (30 s from the middle of each), encoded at 128 kbps and decoded back,
+scored against the lossless original. SI-SDR is higher-better; LSD (n_fft 2048, log10 power) lower:
+
+| Input (mean of 8) | SI-SDR dB | LSD < 16 kHz | LSD 16–20 kHz | LSD > 20 kHz |
+|---|---|---|---|---|
+| Opus 128k (libopus; keeps up to 20.1 kHz) | **19.78** | **0.441** | **0.768** | 4.058 |
+| + Apollo official | 17.31 | 0.747 | 1.032 | 1.284 |
+| + Apollo universal | 18.44 | 0.593 | 0.989 | 1.348 |
+| AAC 128k (Apple; cut at 17.8 kHz) | **20.91** | 0.585 | 4.105 | 4.576 |
+| + Apollo official | 17.64 | **0.527** | **0.871** | 0.996 |
+| + Apollo universal | 18.85 | 0.587 | 1.143 | 1.532 |
+| + Apollo official above the cutoff only | 20.72 | 0.585 | 1.085 | 0.996 |
+| MP3 128k (LAME; cut at 16.6 kHz) | **20.80** | 0.650 | 5.000 | 4.669 |
+| + Apollo official | 17.57 | **0.566** | **0.857** | 0.952 |
+| + Apollo official above the cutoff only | 20.43 | 0.639 | 0.877 | 0.952 |
+
+Then what it was for: four stems (bs-roformer, `stems --stems 4`) from four of the excerpts, SDR
+against MUSDB's own stems (the mean over vocals, drums, bass and other; vocals over the three
+excerpts that have any):
+
+| Separated from | Mean SDR dB |
+|---|---|
+| lossless | 12.57 |
+| AAC 128k | 11.98 |
+| AAC 128k + Apollo official | 11.15 |
+| AAC 128k + Apollo above the cutoff only | 11.96 |
+| Opus 128k | 11.96 |
+| Opus 128k + Apollo official | 10.43 |
+
+Apollo regenerates the whole spectrum, so it fills a cut band convincingly (LSD 16–20 kHz 4.1–5.0 →
+0.86–0.87) but costs 2.5–3.3 dB SI-SDR in the band it should leave alone, and on Opus — which keeps
+everything up to 20 kHz at these rates (a YouTube rip checked was Opus at 140 kbps, full band to
+20 kHz) — it makes every audible measure worse. Splicing its output in above the measured cutoff
+keeps the SI-SDR (−0.2 dB) and the band gain, but moves the stems by 0.02 dB: the 0.6 dB that
+128 kbps costs separation is in-band codec damage, which Apollo does not undo. Nothing ships; the
+script is kept. (The official weights' CC BY-SA would have allowed publishing the asset; the
+universal checkpoint, with no licence, would have stayed local.)
+
 ## Requirements
 
 macOS 27 (Core AI for Demucs; the MDX path alone needed only 26), Swift 6.2. Core ML, Core AI and Accelerate (system frameworks); no
